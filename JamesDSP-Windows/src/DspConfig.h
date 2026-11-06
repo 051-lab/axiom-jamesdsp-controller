@@ -15,6 +15,10 @@
 #include <algorithm>
 #include <vector>
 #include <windows.h>
+#include <memory>
+#include <mutex>
+#include <functional>
+#include "LiveprogSession.h"
 
 extern "C" {
 #include "jdsp/jdsp_header.h"
@@ -103,6 +107,7 @@ struct DspConfig {
     
     // === LiveProg (EEL Scripting) ===
     bool liveprogEnabled = false;
+    bool liveprogFrozen = false;
     std::string liveprogFile;  // Path to .eel script
     std::map<std::string, double> liveprogParams;
 
@@ -142,11 +147,17 @@ public:
     DspController(JamesDSPLib* dsp, int sampleRate, int blockSize);
     ~DspController();
     
-    void applyConfig(const DspConfig& config, bool forceRefresh = false);
+    void applyConfig(const DspConfig& config, bool forceRefresh = false, std::function<bool()> stillCurrent = {});
     void process(float* interleaved, size_t frames);
     void printStatus() const;
     
 private:
+    std::unique_ptr<LiveprogSession> m_liveprog;
+    std::mutex m_engineMutex;
+    LiveprogRequest m_lastLiveprogRequest;
+    bool m_haveLiveprogRequest=false;
+    uint64_t m_liveprogGeneration=0;
+    std::string m_liveprogReadError;
     JamesDSPLib* m_dsp;
     int m_sampleRate;
     int m_blockSize;
@@ -164,7 +175,6 @@ private:
     // Cache for file-based effects
     std::string m_loadedDdcFile;
     std::string m_loadedConvolverFile;
-    std::string m_loadedLiveprogFile;
     
     void applyLimiter(const DspConfig& config);
     void applyBassBoost(const DspConfig& config);
@@ -176,7 +186,8 @@ private:
     void applyCrossfeed(const DspConfig& config);
     void applyDdc(const DspConfig& config);
     void applyConvolver(const DspConfig& config);
-    void applyLiveprog(const DspConfig& config);
+    void applyLiveprog(const DspConfig& config,bool forceRefresh,std::function<bool()> stillCurrent);
+    void processBlock(float* interleaved,size_t frames);
     bool applyDarwin(const DspConfig& config);
     void applyArbMag(const DspConfig& config);
     void restorePrimaryOutputStages();

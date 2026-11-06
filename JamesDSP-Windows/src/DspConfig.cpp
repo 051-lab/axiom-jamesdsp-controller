@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstring>
 #include <vector>
+#include <stdexcept>
 
 // dr_wav for WAV file loading (already implemented in libjamesdsp)
 #include "Effects/eel2/dr_wav.h"
@@ -189,6 +190,7 @@ bool ConfigFile::load(const std::string& filename, DspConfig& config) {
         else if (currentSection == "liveprog") {
             if (key == "enabled") config.liveprogEnabled = parseBool(value);
             else if (key == "file") config.liveprogFile = value;
+            else if (key == "frozen") config.liveprogFrozen = parseBool(value);
             else if (key.rfind("param.", 0) == 0 && key.size() > 6) {
                 config.liveprogParams[originalKey.substr(6)] = parseDouble(value);
             }
@@ -272,6 +274,7 @@ bool ConfigFile::save(const std::string& filename, const DspConfig& config) {
     file << "[LiveProg]\n";
     file << "enabled = " << (config.liveprogEnabled ? "true" : "false") << "\n";
     file << "file = " << config.liveprogFile << "\n";
+    file << "frozen = " << (config.liveprogFrozen ? "true" : "false") << "\n";
     for (const auto& param : config.liveprogParams) {
         file << "param." << param.first << " = " << param.second << "\n";
     }
@@ -288,9 +291,15 @@ bool ConfigFile::save(const std::string& filename, const DspConfig& config) {
 
 DspController::DspController(JamesDSPLib* dsp, int sampleRate, int blockSize)
     : m_dsp(dsp), m_sampleRate(sampleRate), m_blockSize(blockSize) {
+    if(blockSize<=0)throw std::invalid_argument("invalid DSP block size");
+    m_darwinInput.resize(static_cast<size_t>(blockSize)*2);
+    m_darwinActiveOutput.resize(static_cast<size_t>(blockSize)*2);
+    m_darwinRetiringOutput.resize(static_cast<size_t>(blockSize)*2);
+    m_liveprog=std::make_unique<LiveprogSession>(dsp);
 }
 
 DspController::~DspController() {
+    m_liveprog.reset();
     destroyEngine(m_retiringDarwinDsp);
     destroyEngine(m_darwinDsp);
 }
@@ -303,16 +312,24 @@ void DspController::destroyEngine(JamesDSPLib*& dsp) {
 }
 
 void DspController::process(float* interleaved, size_t frames) {
-    if (!interleaved || frames == 0) return;
+    if(!interleaved || !frames)return;
+    std::unique_lock<std::mutex> lock(m_engineMutex,std::try_to_lock);
+    if(!lock.owns_lock())return; // Bounded bypass while control changes effect state.
+    while(frames){
+        const size_t count=(std::min)(frames,static_cast<size_t>(m_blockSize));
+        processBlock(interleaved,count);interleaved+=count*2;frames-=count;
+    }
+}
+void DspController::processBlock(float* interleaved,size_t frames) {
     if (m_dsp && m_dsp->processFloatMultiplexd) {
         m_dsp->processFloatMultiplexd(m_dsp, interleaved, interleaved, frames);
     }
 
     if (m_darwinCrossfadeFrames > 0) {
         const size_t samples = frames * 2;
-        m_darwinInput.assign(interleaved, interleaved + samples);
-        m_darwinActiveOutput = m_darwinInput;
-        m_darwinRetiringOutput = m_darwinInput;
+        std::copy_n(interleaved,samples,m_darwinInput.begin());
+        std::copy_n(interleaved,samples,m_darwinActiveOutput.begin());
+        std::copy_n(interleaved,samples,m_darwinRetiringOutput.begin());
         if (m_darwinDsp && m_darwinDsp->processFloatMultiplexd) {
             m_darwinDsp->processFloatMultiplexd(
                 m_darwinDsp,
@@ -341,7 +358,7 @@ void DspController::process(float* interleaved, size_t frames) {
         }
         m_darwinCrossfadePosition += frames;
         if (m_darwinCrossfadePosition >= m_darwinCrossfadeFrames) {
-            destroyEngine(m_retiringDarwinDsp);
+            // Retired engine is reclaimed by the control owner on its next tick.
             m_darwinCrossfadeFrames = 0;
             m_darwinCrossfadePosition = 0;
             m_darwinOwnsOutput = m_darwinDsp != nullptr;
@@ -518,50 +535,42 @@ void DspController::applyConvolver(const DspConfig& config) {
     }
 }
 
-void DspController::applyLiveprog(const DspConfig& config) {
-    if (config.liveprogEnabled && !config.liveprogFile.empty()) {
-        // Only reload if file changed
-        if (m_loadedLiveprogFile != config.liveprogFile) {
-            std::ifstream file(config.liveprogFile);
-            if (file.is_open()) {
-                std::stringstream buffer;
-                buffer << file.rdbuf();
-                std::string content = buffer.str();
-                
-                char errorBuffer[1024] = {0};
-                int result = LiveProgStringParser(
-                    m_dsp,
-                    const_cast<char*>(content.c_str()),
-                    errorBuffer,
-                    sizeof(errorBuffer));
-                if (result > 0) {
-                    LiveProgEnable(m_dsp);
-                    m_loadedLiveprogFile = config.liveprogFile;
-                    std::cout << "[LIVEPROG] Loaded: " << config.liveprogFile
-                              << " (" << checkErrorCode(result) << ")" << std::endl;
-                } else {
-                    std::cerr << "[LIVEPROG] Compilation error (" << result << "): " 
-                              << checkErrorCode(result) << std::endl;
-                    if (errorBuffer[0] != '\0') {
-                        std::cerr << "[LIVEPROG] Compiler detail: " << errorBuffer << std::endl;
-                    }
-                    std::cerr << "[LIVEPROG] Previous working script remains active." << std::endl;
-                }
-            } else {
-                std::cerr << "[LIVEPROG] File not found: " << config.liveprogFile << std::endl;
-            }
-        }
-        if (m_loadedLiveprogFile == config.liveprogFile) {
-            for (const auto& param : config.liveprogParams) {
-                if (!LiveProgSetVariable(m_dsp, param.first.c_str(), static_cast<float>(param.second))) {
-                    std::cerr << "[LIVEPROG] Rejected variable update: " << param.first << std::endl;
-                }
-            }
-        }
-    } else {
-        LiveProgDisable(m_dsp);
-        m_loadedLiveprogFile.clear();
+void DspController::applyLiveprog(const DspConfig& config,bool forceRefresh,std::function<bool()> stillCurrent) {
+    LiveprogRequest request;
+    request.path=config.liveprogFile;request.enabled=config.liveprogEnabled;request.frozen=config.liveprogFrozen;
+    for(const auto& p:config.liveprogParams)request.parameters[p.first]=static_cast<float>(p.second);
+    if(!request.path.empty()){
+        std::ifstream file(request.path,std::ios::binary);
+        if(!file){
+            if(m_liveprogReadError!=request.path){std::cerr<<"[LIVEPROG] Cannot read source: "<<request.path<<std::endl;m_liveprogReadError=request.path;}
+            // Keep last-valid source, but still honor independent enable/freeze.
+            request.source=m_lastLiveprogRequest.source;request.path=m_lastLiveprogRequest.path;
+        } else {std::ostringstream bytes;bytes<<file.rdbuf();request.source=bytes.str();m_liveprogReadError.clear();}
     }
+    const bool changed=!m_haveLiveprogRequest || forceRefresh || request.path!=m_lastLiveprogRequest.path ||
+        request.source!=m_lastLiveprogRequest.source || request.parameters!=m_lastLiveprogRequest.parameters ||
+        request.enabled!=m_lastLiveprogRequest.enabled || request.frozen!=m_lastLiveprogRequest.frozen;
+    LiveprogResult result;
+    if(changed){
+        if(m_liveprogGeneration==UINT64_MAX)throw std::overflow_error("LiveProg generation exhausted");
+        request.generation=++m_liveprogGeneration;m_liveprog->setDesiredGeneration(request.generation);
+        const auto expected=request.source;const auto path=request.path;
+        auto validate=[expected,path,stillCurrent]{
+            if(stillCurrent && !stillCurrent())return false;
+            if(path.empty())return true;
+            std::ifstream file(path,std::ios::binary);if(!file)return false;
+            std::ostringstream bytes;bytes<<file.rdbuf();return bytes.str()==expected;
+        };
+        m_lastLiveprogRequest=request;m_haveLiveprogRequest=true;
+        result=m_liveprog->submit(request,forceRefresh,std::move(validate));
+    } else result=m_liveprog->pump();
+    if(changed || result.state==LiveprogState::Stale){
+        std::cout<<"[LIVEPROG] generation="<<result.generation<<" state="<<static_cast<int>(result.state)<<" source="<<result.sourceHash<<std::endl;
+        if(result.diagnostic.message[0])std::cerr<<"[LIVEPROG] "<<result.diagnostic.message<<std::endl;
+        for(const auto& p:result.parameters)if(p.second!=LIVEPROG_PARAMETER_APPLIED)
+            std::cerr<<"[LIVEPROG] parameter="<<p.first<<" outcome="<<static_cast<int>(p.second)<<std::endl;
+    }
+    if(result.state==LiveprogState::Stale)m_haveLiveprogRequest=false;
 }
 
 JamesDSPLib* DspController::buildDarwinEngine(const DspConfig& config) {
@@ -665,9 +674,13 @@ void DspController::applyArbMag(const DspConfig& config) {
     }
 }
 
-void DspController::applyConfig(const DspConfig& config, bool forceRefresh) {
+void DspController::applyConfig(const DspConfig& config, bool forceRefresh,std::function<bool()> stillCurrent) {
+    // Serialized control thread only. Prepare can overlap processing through the bridge.
+    applyLiveprog(config,forceRefresh,stillCurrent);
+    if(stillCurrent && !stillCurrent())return;
+    std::lock_guard<std::mutex> lock(m_engineMutex);
+    if(!m_darwinCrossfadeFrames)destroyEngine(m_retiringDarwinDsp);
     if (forceRefresh) {
-        m_loadedLiveprogFile.clear();
         m_loadedDdcFile.clear();
         m_loadedConvolverFile.clear();
     }
@@ -741,18 +754,6 @@ void DspController::applyConfig(const DspConfig& config, bool forceRefresh) {
         config.convolverEnabled != m_currentConfig.convolverEnabled ||
         config.convolverFile != m_currentConfig.convolverFile) {
         applyConvolver(config);
-    }
-    if (forceRefresh ||
-        config.liveprogEnabled != m_currentConfig.liveprogEnabled ||
-        config.liveprogFile != m_currentConfig.liveprogFile) {
-        applyLiveprog(config);
-    } else if (config.liveprogEnabled &&
-               config.liveprogParams != m_currentConfig.liveprogParams) {
-        for (const auto& param : config.liveprogParams) {
-            if (!LiveProgSetVariable(m_dsp, param.first.c_str(), static_cast<float>(param.second))) {
-                std::cerr << "[LIVEPROG] Rejected variable update: " << param.first << std::endl;
-            }
-        }
     }
     if (forceRefresh ||
         config.arbMagEnabled != m_currentConfig.arbMagEnabled ||

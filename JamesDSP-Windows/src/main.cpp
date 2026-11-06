@@ -37,6 +37,8 @@
 #include <ksmedia.h>
 
 #include "DspConfig.h"
+#include "DspControlWorker.h"
+#include <memory>
 
 struct DeviceShareMode;
 
@@ -681,6 +683,7 @@ void AudioProcessingLoop(IMMDevice* captureDevice, IMMDevice* renderDevice) {
     HANDLE mmcssHandle = nullptr;
     DWORD mmcssTaskIndex = 0;
     std::thread* kbThread = nullptr;
+    std::unique_ptr<DspControlWorker> controlWorker;
     std::vector<float> captureFloat;
     std::vector<float> dspFloat;
     std::vector<float> resampledDspFloat;
@@ -783,10 +786,9 @@ void AudioProcessingLoop(IMMDevice* captureDevice, IMMDevice* renderDevice) {
         int dspBlockSize = 960;
         if (!initDsp(captureFormat->nSamplesPerSec, dspBlockSize)) goto cleanup;
         
-        // Load and apply config
-        ConfigFile::load(g_configFile, g_config);
-        g_controller->applyConfig(g_config, true);
-        g_controller->printStatus();
+        // Initial control preparation finishes before streams start.
+        try {controlWorker=std::make_unique<DspControlWorker>(*g_controller,g_configFile,g_watchConfig);}
+        catch(const std::exception& error){std::cerr<<"[CONTROL] Startup failed: "<<error.what()<<std::endl;goto cleanup;}
     }
     
     // Pre-fill render buffer
@@ -811,7 +813,6 @@ void AudioProcessingLoop(IMMDevice* captureDevice, IMMDevice* renderDevice) {
     
     std::cout << "\n[INFO] Processing started. Press R=reload, S=status, Q=quit\n" << std::endl;
     
-    ULONGLONG configStamp = GetFileWriteStamp(g_configFile);
     uint64_t processedFrames = 0;
     uint64_t droppedFrames = 0;
     uint64_t silentFrames = 0;
@@ -834,25 +835,11 @@ void AudioProcessingLoop(IMMDevice* captureDevice, IMMDevice* renderDevice) {
 
     // Main loop
     while (g_running) {
-        if (g_watchConfig) {
-            ULONGLONG nextStamp = GetFileWriteStamp(g_configFile);
-            if (nextStamp != 0 && nextStamp != configStamp) {
-                configStamp = nextStamp;
-                g_reloadConfig = true;
-            }
-        }
+        if(g_reloadConfig.exchange(false))controlWorker->requestReload();
 
-        // Check for config reload request
-        if (g_reloadConfig.exchange(false)) {
-            std::cout << "\n[INFO] Reloading config..." << std::endl;
-            ConfigFile::load(g_configFile, g_config);
-            g_controller->applyConfig(g_config, false);
-            g_controller->printStatus();
-        }
-        
         // Check for status request
         if (g_showStatus.exchange(false)) {
-            g_controller->printStatus();
+            controlWorker->requestStatus();
             PrintAudioHealth(
                 processedFrames, droppedFrames, silentFrames, packets, conversionErrors,
                 captureDiscontinuities, renderStarvations, renderErrors,
@@ -1008,6 +995,7 @@ void AudioProcessingLoop(IMMDevice* captureDevice, IMMDevice* renderDevice) {
     delete kbThread;
     
 cleanup:
+    controlWorker.reset(); // Stop producers and join control before freeing DSP state.
     cleanupDsp();
     if (mmcssHandle) AvRevertMmThreadCharacteristics(mmcssHandle);
     if (captureEvent) CloseHandle(captureEvent);

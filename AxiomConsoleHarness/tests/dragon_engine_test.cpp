@@ -1,3 +1,4 @@
+#include "LiveprogSession.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -54,7 +55,8 @@ public:
         JamesDSPGlobalMemoryAllocation();
         m_dsp = std::make_unique<JamesDSPLib>();
         std::memset(m_dsp.get(), 0, sizeof(JamesDSPLib));
-        JamesDSPInit(m_dsp.get(), 8, 48000.0f);
+        JamesDSPInit(m_dsp.get(), kChunk, 48000.0f);
+        m_session=std::make_unique<LiveprogSession>(m_dsp.get());
         JLimiterSetEnabled(m_dsp.get(), 0);
         m_input.resize(kChunk * 2);
         m_output.resize(kChunk * 2);
@@ -62,30 +64,31 @@ public:
 
     ~Engine()
     {
+        m_session.reset();
         JamesDSPFree(m_dsp.get());
         JamesDSPGlobalMemoryDeallocation();
     }
 
     bool loadScript(const std::string& text)
     {
-        char error[512] = {};
-        int result = LiveProgStringParser(m_dsp.get(), const_cast<char*>(text.c_str()), error, sizeof(error));
-        std::printf("LiveProgStringParser result: %d\n", result);
-        if (result <= 0) {
-            if (error[0] != '\0') std::fprintf(stderr, "Compiler detail: %s\n", error);
-            return false;
-        }
-        LiveProgEnable(m_dsp.get());
-        return true;
+        m_request.source=text;m_request.path="Dragon fixture";m_request.enabled=true;
+        m_request.generation=1;m_session->setDesiredGeneration(1);
+        auto result=m_session->submit(m_request);
+        if(result.state!=LiveprogState::Published){std::fprintf(stderr,"Compiler detail: %s\n",result.diagnostic.message);return false;}
+        std::printf("Owned source SHA256: %s\n",result.sourceHash.c_str());return true;
     }
 
-    bool setParam(const char* name, float value)
-    {
-        int result = LiveProgSetVariable(m_dsp.get(), name, value);
-        if (result != 1) {
-            std::printf("  LiveProgSetVariable(%s, %g) rejected\n", name, value);
-        }
-        return result == 1;
+    LiveProgParameterResult setParamOutcome(const char* name,float value){
+        ++m_request.generation;m_session->setDesiredGeneration(m_request.generation);
+        m_request.parameters[name]=value;
+        auto result=m_session->submit(m_request);
+        auto found=result.parameters.find(name);
+        return found==result.parameters.end()?LIVEPROG_PARAMETER_REJECTED:found->second;
+    }
+    bool setParam(const char* name,float value){
+        const auto outcome=setParamOutcome(name,value);
+        if(outcome!=LIVEPROG_PARAMETER_APPLIED)std::printf("parameter %s outcome=%d\n",name,static_cast<int>(outcome));
+        return outcome==LIVEPROG_PARAMETER_APPLIED;
     }
 
     double steadyStateRmsDb()
@@ -125,6 +128,8 @@ public:
 
 private:
     std::unique_ptr<JamesDSPLib> m_dsp;
+    std::unique_ptr<LiveprogSession> m_session;
+    LiveprogRequest m_request;
     std::vector<float> m_input;
     std::vector<float> m_output;
 };
@@ -217,13 +222,13 @@ void runTrimTest(Engine& engine)
 
 int main(int argc, char* argv[])
 {
-    if (argc != 2) {
+    if ((argc != 2 && argc != 3) || (argc==2 && std::strcmp(argv[1],"--legacy-control-policy")==0)) {
         std::fprintf(stderr, "SKIP: supply the Dragon fixture path with JDSP_DRAGON_SCRIPT; no signal test executed.\n");
         return 77;
     }
     const char* scriptPath = argv[1];
 
-    std::ifstream file(scriptPath);
+    std::ifstream file(scriptPath,std::ios::binary);
     if (!file.is_open()) {
         std::fprintf(stderr, "FAIL: cannot open script: %s\n", scriptPath);
         return 2;
@@ -236,6 +241,13 @@ int main(int argc, char* argv[])
     Engine engine;
     if (!engine.loadScript(script)) return 1;
 
+    if(argc==3 && std::strcmp(argv[2],"--legacy-control-policy")==0){
+        for(const char *name:{"trim","drive","comp","bump","rolloff","bias","wflutter","hiss"})
+            expect(engine.setParamOutcome(name,0)==LIVEPROG_PARAMETER_RELOAD_REQUIRED,"legacy no-slider reports reload-required");
+        engine.setProbe({.01,1000});
+        for(float value:engine.steadyStateOutput())expect(std::isfinite(value),"legacy last-valid output remains finite");
+        return g_failures?1:0;
+    }
     std::printf("\n--- trim (reference attenuation) ---\n");
     runTrimTest(engine);
     std::printf("\n--- parameter sweep ---\n");
