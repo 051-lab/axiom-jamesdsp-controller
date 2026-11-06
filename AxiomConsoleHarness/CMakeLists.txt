@@ -9,10 +9,27 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(REPO_ROOT "${CMAKE_CURRENT_LIST_DIR}/..")
-set(JDSP_PATH "${REPO_ROOT}/JDSP4Linux/libjamesdsp/subtree/Main/libjamesdsp/jni/jamesdsp")
+set(JDSP_SHARED_CORE_ROOT "${REPO_ROOT}/third_party/JamesDSPManager" CACHE PATH "Pinned shared JamesDSPManager checkout")
+set(JDSP_QUALIFIED_CORE "1c349d36733d696649793f98885f3103bef18b89")
+if(NOT EXISTS "${JDSP_SHARED_CORE_ROOT}/Main/libjamesdsp/jni/jamesdsp/jdsp/Effects/liveprogRuntime.c")
+    message(FATAL_ERROR "Qualified shared core missing; initialize third_party/JamesDSPManager")
+endif()
+find_package(Git REQUIRED)
+execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${JDSP_SHARED_CORE_ROOT}" rev-parse HEAD
+    RESULT_VARIABLE JDSP_GIT_RESULT OUTPUT_VARIABLE JDSP_CORE_REVISION OUTPUT_STRIP_TRAILING_WHITESPACE)
+if(NOT JDSP_GIT_RESULT EQUAL 0 OR NOT JDSP_CORE_REVISION STREQUAL JDSP_QUALIFIED_CORE)
+    message(FATAL_ERROR "Shared core is not the qualified pin ${JDSP_QUALIFIED_CORE}")
+endif()
+execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${JDSP_SHARED_CORE_ROOT}" status --porcelain
+    RESULT_VARIABLE JDSP_STATUS_RESULT OUTPUT_VARIABLE JDSP_CORE_STATUS OUTPUT_STRIP_TRAILING_WHITESPACE)
+if(NOT JDSP_STATUS_RESULT EQUAL 0 OR NOT JDSP_CORE_STATUS STREQUAL "")
+    message(FATAL_ERROR "Shared core checkout must be clean")
+endif()
+set(JDSP_PATH "${JDSP_SHARED_CORE_ROOT}/Main/libjamesdsp/jni/jamesdsp")
 set(WIN_APP "${REPO_ROOT}/JamesDSP-Windows")
 
-file(GLOB_RECURSE JDSP_SOURCES "${JDSP_PATH}/*.c")
+file(GLOB_RECURSE JDSP_SOURCES CONFIGURE_DEPENDS "${JDSP_PATH}/jdsp/*.c")
+list(APPEND JDSP_SOURCES "${JDSP_PATH}/cpthread.c")
 list(FILTER JDSP_SOURCES EXCLUDE REGEX ".*eel2/cpthread.c")
 
 add_library(AxiomJamesDSPCore STATIC
@@ -25,7 +42,7 @@ target_include_directories(AxiomJamesDSPCore PUBLIC
     "${JDSP_PATH}"
     "${JDSP_PATH}/jdsp"
     "${JDSP_PATH}/jdsp/Effects/eel2"
-    "${REPO_ROOT}/JDSP4Linux/libjamesdsp"
+    "${JDSP_SHARED_CORE_ROOT}/Main/libjamesdsp"
 )
 
 target_compile_definitions(AxiomJamesDSPCore PUBLIC
@@ -34,6 +51,14 @@ target_compile_definitions(AxiomJamesDSPCore PUBLIC
     NOMINMAX
     _CRT_SECURE_NO_WARNINGS
 )
+
+set_target_properties(AxiomJamesDSPCore PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+if(MSVC)
+    target_compile_options(AxiomJamesDSPCore PUBLIC /fp:strict)
+    target_compile_options(AxiomJamesDSPCore PRIVATE $<$<COMPILE_LANGUAGE:C>:/experimental:c11atomics>)
+else()
+    message(FATAL_ERROR "This Windows qualification currently requires the validated MSVC toolchain")
+endif()
 
 add_executable(AxiomJamesDSPConsole
     "${WIN_APP}/src/main.cpp"
@@ -53,6 +78,15 @@ set_target_properties(AxiomJamesDSPConsole PROPERTIES OUTPUT_NAME JamesDSPConsol
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(JamesDSPPackedPcmTests
+        "${JDSP_SHARED_CORE_ROOT}/tests/native/packed_pcm_test.c")
+    target_include_directories(JamesDSPPackedPcmTests PRIVATE "${JDSP_SHARED_CORE_ROOT}/tests/native")
+    target_compile_options(JamesDSPPackedPcmTests PRIVATE /experimental:c11atomics)
+    target_link_libraries(JamesDSPPackedPcmTests PRIVATE AxiomJamesDSPCore winmm)
+    add_test(NAME packed_pcm COMMAND JamesDSPPackedPcmTests)
+    add_test(NAME packed_pcm_failed_check COMMAND JamesDSPPackedPcmTests --intentional-failure)
+    set_tests_properties(packed_pcm_failed_check PROPERTIES WILL_FAIL TRUE)
+
     add_executable(AxiomJamesDSPNativeTests
         "${CMAKE_CURRENT_LIST_DIR}/tests/liveprog_native_tests.cpp"
     )
