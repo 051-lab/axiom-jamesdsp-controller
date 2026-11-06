@@ -14,9 +14,6 @@ extern "C" {
 
 namespace {
 
-const char* kDefaultScriptPath =
-    "C:\\Users\\soloa\\Documents\\EELVault\\dsp\\dragon\\dragon.eel";
-
 int g_failures = 0;
 
 void expect(bool condition, const char* message)
@@ -220,7 +217,11 @@ void runTrimTest(Engine& engine)
 
 int main(int argc, char* argv[])
 {
-    const char* scriptPath = argc > 1 ? argv[1] : kDefaultScriptPath;
+    if (argc != 2) {
+        std::fprintf(stderr, "SKIP: supply the Dragon fixture path with JDSP_DRAGON_SCRIPT; no signal test executed.\n");
+        return 77;
+    }
+    const char* scriptPath = argv[1];
 
     std::ifstream file(scriptPath);
     if (!file.is_open()) {
