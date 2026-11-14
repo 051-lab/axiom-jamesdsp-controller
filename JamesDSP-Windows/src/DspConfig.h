@@ -156,7 +156,7 @@ private:
     std::mutex m_engineMutex;
     LiveprogRequest m_lastLiveprogRequest;
     bool m_haveLiveprogRequest=false;
-    uint64_t m_liveprogGeneration=0;
+    uint64_t m_liveprogGeneration=0,m_reportedOutputDrops=0;
     std::string m_liveprogReadError;
     JamesDSPLib* m_dsp;
     int m_sampleRate;

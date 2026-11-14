@@ -10,7 +10,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(REPO_ROOT "${CMAKE_CURRENT_LIST_DIR}/..")
 set(JDSP_SHARED_CORE_ROOT "${REPO_ROOT}/third_party/JamesDSPManager" CACHE PATH "Pinned shared JamesDSPManager checkout")
-set(JDSP_QUALIFIED_CORE "1c349d36733d696649793f98885f3103bef18b89")
+set(JDSP_QUALIFIED_CORE "4cfbcb0dadfece8613618ab6719ca255eb70a992")
 if(NOT EXISTS "${JDSP_SHARED_CORE_ROOT}/Main/libjamesdsp/jni/jamesdsp/jdsp/Effects/liveprogRuntime.c")
     message(FATAL_ERROR "Qualified shared core missing; initialize third_party/JamesDSPManager")
 endif()
@@ -34,6 +34,7 @@ list(FILTER JDSP_SOURCES EXCLUDE REGEX ".*eel2/cpthread.c")
 
 add_library(AxiomJamesDSPCore STATIC
     ${JDSP_SOURCES}
+    "${WIN_APP}/src/WindowsLiveprogOutput.cpp"
 )
 
 target_include_directories(AxiomJamesDSPCore PUBLIC
@@ -50,6 +51,7 @@ target_compile_definitions(AxiomJamesDSPCore PUBLIC
     _WIN32
     NOMINMAX
     _CRT_SECURE_NO_WARNINGS
+    CUSTOM_CMD
 )
 
 set_target_properties(AxiomJamesDSPCore PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
@@ -83,6 +85,18 @@ target_compile_options(AxiomLiveprogSession PRIVATE /EHsc)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(JamesDSPLiveprogLifecycleTests tests/liveprog_lifecycle_tests.cpp)
+    target_link_libraries(JamesDSPLiveprogLifecycleTests PRIVATE AxiomLiveprogSession winmm)
+    target_compile_options(JamesDSPLiveprogLifecycleTests PRIVATE /EHsc)
+    add_test(NAME liveprog_lifecycle COMMAND JamesDSPLiveprogLifecycleTests)
+    add_test(NAME liveprog_lifecycle_failed_check COMMAND JamesDSPLiveprogLifecycleTests --intentional-failure)
+    set_tests_properties(liveprog_lifecycle_failed_check PROPERTIES WILL_FAIL TRUE)
+    add_executable(JamesDSPLiveprogOutputTests tests/liveprog_output_tests.cpp)
+    target_link_libraries(JamesDSPLiveprogOutputTests PRIVATE AxiomLiveprogSession winmm)
+    target_compile_options(JamesDSPLiveprogOutputTests PRIVATE /EHsc)
+    add_test(NAME liveprog_output COMMAND JamesDSPLiveprogOutputTests)
+    add_test(NAME liveprog_output_failed_check COMMAND JamesDSPLiveprogOutputTests --intentional-failure)
+    set_tests_properties(liveprog_output_failed_check PROPERTIES WILL_FAIL TRUE)
     add_executable(JamesDSPLiveprogSessionTests tests/liveprog_session_tests.cpp "${WIN_APP}/src/DspConfig.cpp")
     target_link_libraries(JamesDSPLiveprogSessionTests PRIVATE AxiomLiveprogSession winmm)
     target_compile_options(JamesDSPLiveprogSessionTests PRIVATE /EHsc)

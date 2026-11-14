@@ -7,7 +7,7 @@ import re
 import shlex
 import subprocess
 
-QUALIFIED_CORE = '1c349d36733d696649793f98885f3103bef18b89'
+QUALIFIED_CORE = '4cfbcb0dadfece8613618ab6719ca255eb70a992'
 
 def check_core_pin(revision):
     if revision != QUALIFIED_CORE:
@@ -59,6 +59,24 @@ def check_compile_commands(commands, core_root, auxiliary_sources=()):
         raise ValueError('exactly one shared interpreter required')
     return sorted(str(p) for p in actual)
 
+def check_output_boundary(commands, sink_source):
+    sink=Path(sink_source).resolve()
+    found=0
+    for entry in commands:
+        source=native_path(entry['file'])
+        if not source.is_absolute():source=native_path(entry['directory'])/source
+        source=source.resolve()
+        args=entry.get('arguments') or shlex.split(entry['command'],posix=False)
+        tokens=[a.strip('"').lower() for a in args]
+        if source==sink:found+=1
+        enabled=False
+        for token in tokens:
+            if token in ('/dcustom_cmd','-dcustom_cmd') or token.startswith(('/dcustom_cmd=','-dcustom_cmd=')):enabled=True
+            if token in ('/ucustom_cmd','-ucustom_cmd'):enabled=False
+        if source.suffix.lower()=='.c' and not enabled:
+            raise ValueError('shared EEL output hook missing')
+    if found!=1:raise ValueError('exactly one owned Windows output sink required')
+
 def check_symbols(symbols):
     if re.search(r'ForTests|JDSP_TEST_HOOKS|StateProbe_|JDSP_ANDROID_TEST_PROBES',symbols):
         raise ValueError('test-only symbol in ordinary Windows binary')
@@ -82,14 +100,19 @@ def main():
     auxiliary=checkout/'tests/native/packed_pcm_test.c'
     commands=json.loads(args.compile_commands.read_text(encoding='utf-8-sig'))
     sources=check_compile_commands(commands,core,[auxiliary])
-    check_symbols(args.symbols.read_text(errors='strict'))
+    sink=Path(__file__).resolve().parents[1]/'JamesDSP-Windows/src/WindowsLiveprogOutput.cpp'
+    check_output_boundary(commands,sink)
+    symbol_text=args.symbols.read_text(errors='strict')
+    check_symbols(symbol_text)
+    if 'writeCircularStringBuf' not in symbol_text:raise ValueError('owned output callback not linked')
     def proof(path):
         return {'path':str(path),'sha256':hashlib.sha256(path.read_bytes()).hexdigest()}
     report={'coreRevision':revision,'strictFp':True,'interpreterCount':1,
         'ordinarySymbolsChecked':proof(args.symbols),
         'compileCommands':proof(args.compile_commands),
         'sources':[proof(Path(p)) for p in sources],
-        'auxiliaryTestSource':proof(auxiliary)}
+        'auxiliaryTestSource':proof(auxiliary),
+        'ownedOutputSource':proof(sink),'customOutputHook':True}
     if args.output.exists():raise ValueError('refusing to overwrite qualification evidence')
     args.output.write_text(json.dumps(report,indent=2)+'\n')
     print(f'Windows boundary PASS: {len(sources)} shared C sources, one interpreter, strict FP, ordinary symbols')

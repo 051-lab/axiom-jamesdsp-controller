@@ -321,9 +321,7 @@ void DspController::process(float* interleaved, size_t frames) {
     }
 }
 void DspController::processBlock(float* interleaved,size_t frames) {
-    if (m_dsp && m_dsp->processFloatMultiplexd) {
-        m_dsp->processFloatMultiplexd(m_dsp, interleaved, interleaved, frames);
-    }
+    m_liveprog->process(interleaved,frames);
 
     if (m_darwinCrossfadeFrames > 0) {
         const size_t samples = frames * 2;
@@ -570,6 +568,10 @@ void DspController::applyLiveprog(const DspConfig& config,bool forceRefresh,std:
         for(const auto& p:result.parameters)if(p.second!=LIVEPROG_PARAMETER_APPLIED)
             std::cerr<<"[LIVEPROG] parameter="<<p.first<<" outcome="<<static_cast<int>(p.second)<<std::endl;
     }
+    for(const auto& record:m_liveprog->output().drain())
+        std::cout<<"[LIVEPROG OUTPUT] generation="<<record.generation<<" truncated="<<record.truncated<<" "<<record.text<<std::endl;
+    const auto dropped=m_liveprog->output().dropped();
+    if(dropped!=m_reportedOutputDrops){std::cout<<"[LIVEPROG OUTPUT] dropped="<<dropped<<std::endl;m_reportedOutputDrops=dropped;}
     if(result.state==LiveprogState::Stale)m_haveLiveprogRequest=false;
 }
 

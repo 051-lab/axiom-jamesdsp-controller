@@ -304,6 +304,7 @@ void keyboardThread() {
 
 // Initialize JamesDSP library
 bool initDsp(int sampleRate, int blockSize) {
+    try {
     g_dsp = new JamesDSPLib();
     if (!g_dsp) {
         std::cerr << "[ERROR] Failed to allocate JamesDSPLib" << std::endl;
@@ -314,10 +315,14 @@ bool initDsp(int sampleRate, int blockSize) {
     JamesDSPGlobalMemoryAllocation();
     JamesDSPInit(g_dsp, blockSize, static_cast<float>(sampleRate));
     
+    if(!g_dsp->isMutexSuccess || !g_dsp->tmpBuffer[0] || !g_dsp->tmpBuffer[1]){
+        std::cerr<<"[ERROR] DSP initialization could not prepare its resources"<<std::endl;return false;
+    }
     g_controller = new DspController(g_dsp, sampleRate, blockSize);
     
     std::cout << "[INFO] JamesDSP initialized @ " << sampleRate << " Hz, block size: " << blockSize << std::endl;
     return true;
+    } catch(const std::exception& error){std::cerr<<"[ERROR] DSP initialization failed: "<<error.what()<<std::endl;return false;}
 }
 
 // Cleanup DSP

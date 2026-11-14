@@ -61,6 +61,7 @@ LiveprogResult LiveprogSession::submit(const LiveprogRequest& request,bool force
 LiveprogResult LiveprogSession::pump(){
     if(m_closing){m_result.state=LiveprogState::Closed;return m_result;}
     if(!m_pending)return m_result;
+    WindowsLiveprogOutputScope outputScope(m_output,m_request.generation);
     std::unique_lock<std::mutex> lock(m_generationMutex);
     if(m_request.generation!=m_desiredGeneration){
         if(m_candidate)LiveProgCandidateDiscard(&m_candidate);
@@ -88,7 +89,12 @@ LiveprogResult LiveprogSession::pump(){
         LiveProgCandidateDiscard(&m_candidate);m_pending=false;m_result.state=LiveprogState::Stale;return m_result;
     }
     if(m_candidate){
+        code=LiveProgEngineControlEnter(m_dsp);
+        if(code==LIVEPROG_RUNTIME_BUSY){m_result.state=LiveprogState::Busy;return m_result;}
+        if(code!=LIVEPROG_RUNTIME_OK){m_pending=false;m_result.state=LiveprogState::Rejected;return m_result;}
         code=LiveProgRuntimePublish(m_runtime,&m_candidate);
+        if(code==LIVEPROG_RUNTIME_OK)m_activeGeneration.store(m_request.generation,std::memory_order_release);
+        LiveProgEngineControlLeave(m_dsp);
         if(code==LIVEPROG_RUNTIME_BUSY){m_result.state=LiveprogState::Busy;return m_result;}
         if(code!=LIVEPROG_RUNTIME_OK){LiveProgCandidateDiscard(&m_candidate);m_pending=false;m_result.state=LiveprogState::Rejected;return m_result;}
         m_published=true;m_activeSource=m_request.source;m_activeInitialParameters=m_request.initialParameters;m_appliedParameters.clear();
@@ -127,4 +133,16 @@ LiveProgRuntimeResult LiveprogSession::close(){
     auto code=JamesDSPDetachLiveprogRuntime(m_dsp);
     if(code!=LIVEPROG_RUNTIME_OK)return code;
     return LiveProgRuntimeDestroy(&m_runtime);
+}
+
+void LiveprogSession::process(float *interleaved,size_t frames) noexcept {
+    if(!interleaved || !frames || !m_dsp->processFloatMultiplexd)return;
+    if(!LiveProgEngineEnter(m_dsp))return;
+    {
+        // Read identity only after engine admission. Publish changes both while
+        // the same gate excludes processing, preventing mixed-generation logs.
+        WindowsLiveprogOutputScope scope(m_output,m_activeGeneration.load(std::memory_order_acquire));
+        m_dsp->processFloatMultiplexd(m_dsp,interleaved,interleaved,frames);
+    }
+    LiveProgEngineLeave(m_dsp);
 }

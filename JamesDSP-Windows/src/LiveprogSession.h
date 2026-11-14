@@ -1,5 +1,7 @@
 #pragma once
 #include <cstdint>
+#include <atomic>
+#include "WindowsLiveprogOutput.h"
 #include <functional>
 #include <map>
 #include <mutex>
@@ -25,7 +27,7 @@ struct LiveprogResult {
 };
 /* One serialized control owner calls submit/pump/close. Only generation
  * invalidation may come from another producer. DSP processing borrows the fixed
- * runtime through the shared engine bridge; no session methods run on audio.
+ * runtime through process(), which uses bounded bridge admission and owned output.
  * Stop future callers and drain processing before destruction. */
 class LiveprogSession {
 public:
@@ -37,9 +39,13 @@ public:
     LiveprogResult submit(const LiveprogRequest& request,bool force=false,std::function<bool()> stillCurrent={});
     LiveprogResult pump();
     LiveProgRuntimeResult close();
+    void process(float *interleaved,size_t frames) noexcept;
+    WindowsLiveprogOutput& output() noexcept {return m_output;}
     const LiveprogResult& result() const {return m_result;}
     LiveProgRuntime *runtime() const {return m_runtime;}
 private:
+    WindowsLiveprogOutput m_output;
+    std::atomic<uint64_t> m_activeGeneration{0};
     JamesDSPLib *m_dsp;
     LiveProgRuntime *m_runtime=nullptr;
     LiveProgCandidate *m_candidate=nullptr;

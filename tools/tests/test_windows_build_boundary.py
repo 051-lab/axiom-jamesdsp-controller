@@ -17,7 +17,7 @@ class WindowsBuildBoundaryTest(unittest.TestCase):
         self.commands = [{'directory':str(self.core),'file':str(p),'arguments':['cl.exe','/fp:strict','/c',str(p)]} for p in self.files]
 
     def test_exact_qualified_pin_required(self):
-        q.check_core_pin('1c349d36733d696649793f98885f3103bef18b89')
+        q.check_core_pin('4cfbcb0dadfece8613618ab6719ca255eb70a992')
         for bad in ('', '8e2f9615381c1c152d5e932bff590691aa8a3b35'):
             with self.assertRaises(ValueError):q.check_core_pin(bad)
 
@@ -43,6 +43,23 @@ class WindowsBuildBoundaryTest(unittest.TestCase):
         q.check_compile_commands(self.commands+[entry],self.core,[extra])
         for commands in (self.commands,self.commands+[entry,entry]):
             with self.assertRaises(ValueError):q.check_compile_commands(commands,self.core,[extra])
+
+    def test_owned_output_hook_and_single_host_sink_required(self):
+        sink=self.core/'WindowsLiveprogOutput.cpp';sink.write_text('void sink(){}')
+        self.commands.append({'directory':str(self.core),'file':str(sink),'arguments':['cl.exe','/fp:strict','/c',str(sink)]})
+        for entry in self.commands:entry['arguments'].append('/DCUSTOM_CMD')
+        q.check_output_boundary(self.commands,sink)
+        for entry in self.commands:entry['arguments'][-1]='-DCUSTOM_CMD'
+        q.check_output_boundary(self.commands,sink)
+        self.commands[0]['arguments'].append('-UCUSTOM_CMD')
+        with self.assertRaises(ValueError):q.check_output_boundary(self.commands,sink)
+        self.commands[0]['arguments'].pop()
+        for entry in self.commands:entry['arguments'][-1]='/DCUSTOM_CMD'
+        self.commands[0]['arguments'].remove('/DCUSTOM_CMD')
+        with self.assertRaises(ValueError):q.check_output_boundary(self.commands,sink)
+        self.commands[0]['arguments'].append('/DCUSTOM_CMD')
+        for commands in (self.commands[:-1],self.commands+[self.commands[-1]]):
+            with self.assertRaises(ValueError):q.check_output_boundary(commands,sink)
 
     def test_ordinary_probe_symbol_rejected(self):
         with self.assertRaises(ValueError):q.check_symbols('External | LiveProgRuntimeSetRevisionForTests')
