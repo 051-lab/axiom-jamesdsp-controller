@@ -71,6 +71,7 @@ static std::atomic<bool> g_reloadConfig{false};
 static std::atomic<bool> g_showStatus{false};
 static JamesDSPLib* g_dsp = nullptr;
 static DspController* g_controller = nullptr;
+static std::string g_controllerSession="standalone";
 static DspConfig g_config;
 static std::string g_configFile;
 static bool g_watchConfig = false;
@@ -318,7 +319,7 @@ bool initDsp(int sampleRate, int blockSize) {
     if(!g_dsp->isMutexSuccess || !g_dsp->tmpBuffer[0] || !g_dsp->tmpBuffer[1]){
         std::cerr<<"[ERROR] DSP initialization could not prepare its resources"<<std::endl;return false;
     }
-    g_controller = new DspController(g_dsp, sampleRate, blockSize);
+    g_controller = new DspController(g_dsp, sampleRate, blockSize,g_controllerSession);
     
     std::cout << "[INFO] JamesDSP initialized @ " << sampleRate << " Hz, block size: " << blockSize << std::endl;
     return true;
@@ -1030,6 +1031,7 @@ int main(int argc, char* argv[]) {
         else if ((strcmp(argv[i], "-c") == 0 || strcmp(argv[i], "--config") == 0) && i + 1 < argc) {
             g_configFile = argv[++i];
         }
+        else if (strcmp(argv[i], "--controller-session") == 0 && i+1<argc) {g_controllerSession=argv[++i];}
         else if (strcmp(argv[i], "--watch-config") == 0) {
             g_watchConfig = true;
         }

@@ -97,7 +97,7 @@ LiveprogResult LiveprogSession::pump(){
         LiveProgEngineControlLeave(m_dsp);
         if(code==LIVEPROG_RUNTIME_BUSY){m_result.state=LiveprogState::Busy;return m_result;}
         if(code!=LIVEPROG_RUNTIME_OK){LiveProgCandidateDiscard(&m_candidate);m_pending=false;m_result.state=LiveprogState::Rejected;return m_result;}
-        m_published=true;m_activeSource=m_request.source;m_activeInitialParameters=m_request.initialParameters;m_appliedParameters.clear();
+        m_published=true;m_activeHash=m_result.sourceHash;m_activeSource=m_request.source;m_activeInitialParameters=m_request.initialParameters;m_appliedParameters.clear();
     }
     for(const auto& p:m_request.parameters){
         if(m_result.parameters.count(p.first))continue;

@@ -21,7 +21,7 @@ set_target_properties(WindowsLifecycleProbeCore PROPERTIES C_STANDARD 11 C_STAND
 target_include_directories(WindowsLifecycleProbeCore PUBLIC "${host}/JamesDSP-Windows/src" "${host}/JamesDSP-Windows/src/compat" "${core}" "${core}/jdsp" "${core}/jdsp/Effects/eel2" "${checkout}/Main/libjamesdsp")
 target_compile_definitions(WindowsLifecycleProbeCore PUBLIC WIN32 _WIN32 NOMINMAX _CRT_SECURE_NO_WARNINGS CUSTOM_CMD JDSP_TEST_HOOKS)
 target_compile_options(WindowsLifecycleProbeCore PUBLIC /fp:strict PRIVATE $<$<COMPILE_LANGUAGE:C>:/experimental:c11atomics>)
-add_executable(WindowsLifecycleFailureTests failure_tests.cpp "${host}/JamesDSP-Windows/src/LiveprogSession.cpp" "${host}/JamesDSP-Windows/src/DspConfig.cpp")
+add_executable(WindowsLifecycleFailureTests failure_tests.cpp "${host}/JamesDSP-Windows/src/LiveprogSession.cpp" "${host}/JamesDSP-Windows/src/DspConfig.cpp" "${host}/JamesDSP-Windows/src/ControllerProtocol.cpp")
 set_target_properties(WindowsLifecycleFailureTests PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 target_compile_options(WindowsLifecycleFailureTests PRIVATE /EHsc)
 target_link_libraries(WindowsLifecycleFailureTests PRIVATE WindowsLifecycleProbeCore bcrypt winmm)

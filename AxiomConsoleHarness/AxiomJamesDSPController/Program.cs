@@ -295,6 +295,8 @@ internal sealed class MainForm : Form
 
     private readonly Icon appIcon = LoadAppIcon();
     private Process? processor;
+    private string processorSessionId="";
+    private readonly NativeLiveprogStatus nativeLiveprogStatus=new();
     private NotifyIcon trayIcon = new();
     private ComboBox captureDevice = new();
     private ComboBox outputDevice = new();
@@ -1460,8 +1462,9 @@ internal sealed class MainForm : Form
             return;
         }
 
+        var nextSessionId=Guid.NewGuid().ToString("N");
         var args = new StringBuilder();
-        args.Append("--watch-config ");
+        args.Append("--controller-session ").Append(nextSessionId).Append(" --watch-config ");
         args.Append("-c ").Append(Quote(configPath)).Append(' ');
         if (capture is not null) args.Append("-i ").Append(capture.Index).Append(' ');
         if (output is not null) args.Append("-o ").Append(output.Index);
@@ -1479,13 +1482,16 @@ internal sealed class MainForm : Form
             },
             EnableRaisingEvents = true
         };
-        nextProcessor.OutputDataReceived += (_, e) => AppendLog(e.Data);
-        nextProcessor.ErrorDataReceived += (_, e) => AppendLog(e.Data);
+        nextProcessor.OutputDataReceived += (_, e) => HandleProcessorOutput(nextProcessor,nextSessionId,e.Data,true);
+        nextProcessor.ErrorDataReceived += (_, e) => HandleProcessorOutput(nextProcessor,nextSessionId,e.Data,false);
         nextProcessor.Exited += (_, _) => BeginInvoke(() => HandleProcessorExited(nextProcessor));
         processor = nextProcessor;
         processorStopRequested = false;
         ResetHealthCounterBaseline();
         processor.Start();
+        processorSessionId=nextSessionId;
+        nativeLiveprogStatus.BeginSession(nextSessionId,processor.Id);
+        nativeLiveprogStatus.ExpectRequest(GetValue("LiveProg","requestid",""));
         processorStartedAt = DateTime.Now;
         lastAudioPackets = 0;
         processor.BeginOutputReadLine();
@@ -1499,6 +1505,7 @@ internal sealed class MainForm : Form
 
     private void StopProcessor()
     {
+        nativeLiveprogStatus.EndSession();processorSessionId="";
         processorStopRequested = true;
         processorRestartPending = false;
         processorRestartTimer.Stop();
@@ -1519,6 +1526,7 @@ internal sealed class MainForm : Form
 
     private void StopAllProcessors()
     {
+        nativeLiveprogStatus.EndSession();processorSessionId="";
         processorStopRequested = true;
         processorRestartPending = false;
         processorRestartTimer.Stop();
@@ -1548,6 +1556,7 @@ internal sealed class MainForm : Form
     private void HandleProcessorExited(Process exitedProcessor)
     {
         if (processor != exitedProcessor) return;
+        nativeLiveprogStatus.EndSession();processorSessionId="";
 
         int exitCode;
         try
@@ -2341,7 +2350,11 @@ internal sealed class MainForm : Form
         {
             UpdateWithoutUiEvents(() => liveProgFileText.Text = GetValue("LiveProg", "file", ""));
         }
-        WriteTextIfChanged(configPath, BuildConfigText());
+        var previousRequest=GetValue("LiveProg","requestid","");
+        var request=Guid.NewGuid().ToString("N");SetValue("LiveProg","requestid",request);
+        try{WriteTextIfChanged(configPath,BuildConfigText());}
+        catch{SetValue("LiveProg","requestid",previousRequest);throw;}
+        nativeLiveprogStatus.ExpectRequest(request);
         SaveControllerState();
     }
 
@@ -2376,23 +2389,9 @@ internal sealed class MainForm : Form
         }
     }
 
-    private static void WriteTextIfChanged(string path, string content)
+    private static void WriteTextIfChanged(string path,string content)
     {
-        if (File.Exists(path) && File.ReadAllText(path).Equals(content, StringComparison.Ordinal)) return;
-        var tempPath = path + ".tmp";
-        File.WriteAllText(tempPath, content, Encoding.UTF8);
-        try
-        {
-            File.Move(tempPath, path, true);
-        }
-        catch (IOException)
-        {
-            File.WriteAllText(path, content, Encoding.UTF8);
-        }
-        finally
-        {
-            if (File.Exists(tempPath)) File.Delete(tempPath);
-        }
+        AtomicConfigurationFile.WriteIfChanged(path,content);
     }
 
     private void LoadLowCutTest()
@@ -3147,7 +3146,7 @@ internal sealed class MainForm : Form
         UpdateProfileManagerStatus();
         if (processor is not { HasExited: false })
         {
-            AppendLog("Settings saved, but processor is stopped. Click Start Processor to hear changes.");
+            AppendLog("Settings queued, but processor is stopped. Click Start Processor to hear changes.");
         }
     }
 
@@ -3533,8 +3532,15 @@ internal sealed class MainForm : Form
         routeStatusLabel.Text = routeText;
         routeStatusLabel.ForeColor = routeError is null ? Color.FromArgb(73, 217, 151) : Color.FromArgb(240, 170, 80);
         var scriptText = $"Script: {GetValue("LiveProg", "file", "")}. Validation: {scriptError ?? "ok"}";
+        var nativeResult=nativeLiveprogStatus.Latest;
+        var nativeText=nativeResult is null
+            ? (processor is {HasExited:false}?"Awaiting structured LiveProg result; legacy processors cannot confirm changes.":"Processor stopped.")
+            : $"Native LiveProg: {nativeResult.State.Replace('_',' ')}; source {(nativeResult.SourcePublished?"published":"unchanged or pending")}. {nativeResult.Message}";
+        if(nativeResult is not null)
+            nativeText+=" "+string.Join(", ",nativeResult.Parameters.Where(p=>p.Value!="applied").Take(8).Select(p=>p.Key+": "+p.Value.Replace('_',' ')));
+        scriptText+=" "+nativeText;
         scriptStatusLabel.Text = scriptText;
-        scriptStatusLabel.ForeColor = scriptError is null ? Color.FromArgb(73, 217, 151) : Color.FromArgb(240, 170, 80);
+        scriptStatusLabel.ForeColor = scriptError is null && (!running || nativeResult?.State is "published" or "updated") ? Color.FromArgb(73, 217, 151) : Color.FromArgb(240, 170, 80);
         diagnosticsRouteLabel.Text = routeText;
         diagnosticsRouteLabel.ForeColor = routeStatusLabel.ForeColor;
         diagnosticsScriptLabel.Text = scriptText;
@@ -3550,15 +3556,24 @@ internal sealed class MainForm : Form
         RefreshSetupStatus();
     }
 
-    private void AppendLog(string? line)
+    private void HandleProcessorOutput(Process owner,string session,string? line,bool stdout)
+    {
+        if(string.IsNullOrWhiteSpace(line) || IsDisposed || Disposing)return;
+        if(InvokeRequired){try{BeginInvoke(()=>HandleProcessorOutput(owner,session,line,stdout));}catch(InvalidOperationException){}return;}
+        if(processor!=owner || processorSessionId!=session)return;
+        if(stdout && nativeLiveprogStatus.Accept(session,line))UpdateStatus();
+        AppendLog(line,stdout);
+    }
+
+    private void AppendLog(string? line,bool parseHealth=true)
     {
         if (string.IsNullOrWhiteSpace(line)) return;
         if (InvokeRequired)
         {
-            BeginInvoke(() => AppendLog(line));
+            BeginInvoke(() => AppendLog(line,parseHealth));
             return;
         }
-        UpdateProcessorHealth(line);
+        if(parseHealth)UpdateProcessorHealth(line);
         logBox.AppendText(line + Environment.NewLine);
     }
 

@@ -108,6 +108,7 @@ struct DspConfig {
     // === LiveProg (EEL Scripting) ===
     bool liveprogEnabled = false;
     bool liveprogFrozen = false;
+    std::string liveprogRequestId="legacy";
     std::string liveprogFile;  // Path to .eel script
     std::map<std::string, double> liveprogParams;
 
@@ -144,7 +145,7 @@ private:
 // Apply configuration to JamesDSPLib
 class DspController {
 public:
-    DspController(JamesDSPLib* dsp, int sampleRate, int blockSize);
+    DspController(JamesDSPLib* dsp, int sampleRate, int blockSize,std::string controllerSession="standalone");
     ~DspController();
     
     void applyConfig(const DspConfig& config, bool forceRefresh = false, std::function<bool()> stillCurrent = {});
@@ -157,7 +158,8 @@ private:
     LiveprogRequest m_lastLiveprogRequest;
     bool m_haveLiveprogRequest=false;
     uint64_t m_liveprogGeneration=0,m_reportedOutputDrops=0;
-    std::string m_liveprogReadError;
+    std::string m_liveprogReadError,m_controllerSession,m_lastProtocol,m_lastLiveprogRequestId="legacy";
+    uint64_t m_protocolSequence=0;
     JamesDSPLib* m_dsp;
     int m_sampleRate;
     int m_blockSize;

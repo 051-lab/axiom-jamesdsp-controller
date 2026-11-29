@@ -14,6 +14,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - uses: actions/setup-dotnet@v4
         with:
@@ -34,4 +36,6 @@ jobs:
         run: dotnet build AxiomConsoleHarness/AxiomJamesDSPController/AxiomJamesDSPController.csproj --configuration Release
 
       - name: Run controller metadata and package tests
+        env:
+          JDSP_NATIVE_PROTOCOL_FIXTURE: ${{ github.workspace }}\build-axiom-console\native-protocol-events.jsonl
         run: dotnet test AxiomConsoleHarness/AxiomJamesDSPController.Tests/AxiomJamesDSPController.Tests.csproj --configuration Release

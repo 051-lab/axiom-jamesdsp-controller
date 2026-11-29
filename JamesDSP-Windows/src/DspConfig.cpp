@@ -3,6 +3,7 @@
  */
 
 #include "DspConfig.h"
+#include "ControllerProtocol.h"
 #include <iostream>
 #include <fstream>
 #include <sstream>
@@ -191,6 +192,7 @@ bool ConfigFile::load(const std::string& filename, DspConfig& config) {
             if (key == "enabled") config.liveprogEnabled = parseBool(value);
             else if (key == "file") config.liveprogFile = value;
             else if (key == "frozen") config.liveprogFrozen = parseBool(value);
+            else if (key == "requestid") config.liveprogRequestId = value;
             else if (key.rfind("param.", 0) == 0 && key.size() > 6) {
                 config.liveprogParams[originalKey.substr(6)] = parseDouble(value);
             }
@@ -275,6 +277,7 @@ bool ConfigFile::save(const std::string& filename, const DspConfig& config) {
     file << "enabled = " << (config.liveprogEnabled ? "true" : "false") << "\n";
     file << "file = " << config.liveprogFile << "\n";
     file << "frozen = " << (config.liveprogFrozen ? "true" : "false") << "\n";
+    file << "requestid = " << config.liveprogRequestId << "\n";
     for (const auto& param : config.liveprogParams) {
         file << "param." << param.first << " = " << param.second << "\n";
     }
@@ -289,8 +292,9 @@ bool ConfigFile::save(const std::string& filename, const DspConfig& config) {
 
 // ============== DspController Implementation ==============
 
-DspController::DspController(JamesDSPLib* dsp, int sampleRate, int blockSize)
+DspController::DspController(JamesDSPLib* dsp, int sampleRate, int blockSize,std::string controllerSession)
     : m_dsp(dsp), m_sampleRate(sampleRate), m_blockSize(blockSize) {
+    m_controllerSession=std::move(controllerSession);
     if(blockSize<=0)throw std::invalid_argument("invalid DSP block size");
     m_darwinInput.resize(static_cast<size_t>(blockSize)*2);
     m_darwinActiveOutput.resize(static_cast<size_t>(blockSize)*2);
@@ -534,18 +538,20 @@ void DspController::applyConvolver(const DspConfig& config) {
 }
 
 void DspController::applyLiveprog(const DspConfig& config,bool forceRefresh,std::function<bool()> stillCurrent) {
+    bool readFailed=false;
     LiveprogRequest request;
     request.path=config.liveprogFile;request.enabled=config.liveprogEnabled;request.frozen=config.liveprogFrozen;
     for(const auto& p:config.liveprogParams)request.parameters[p.first]=static_cast<float>(p.second);
     if(!request.path.empty()){
         std::ifstream file(request.path,std::ios::binary);
         if(!file){
+            readFailed=true;
             if(m_liveprogReadError!=request.path){std::cerr<<"[LIVEPROG] Cannot read source: "<<request.path<<std::endl;m_liveprogReadError=request.path;}
             // Keep last-valid source, but still honor independent enable/freeze.
             request.source=m_lastLiveprogRequest.source;request.path=m_lastLiveprogRequest.path;
         } else {std::ostringstream bytes;bytes<<file.rdbuf();request.source=bytes.str();m_liveprogReadError.clear();}
     }
-    const bool changed=!m_haveLiveprogRequest || forceRefresh || request.path!=m_lastLiveprogRequest.path ||
+    const bool changed=!m_haveLiveprogRequest || forceRefresh || config.liveprogRequestId!=m_lastLiveprogRequestId || request.path!=m_lastLiveprogRequest.path ||
         request.source!=m_lastLiveprogRequest.source || request.parameters!=m_lastLiveprogRequest.parameters ||
         request.enabled!=m_lastLiveprogRequest.enabled || request.frozen!=m_lastLiveprogRequest.frozen;
     LiveprogResult result;
@@ -559,19 +565,20 @@ void DspController::applyLiveprog(const DspConfig& config,bool forceRefresh,std:
             std::ifstream file(path,std::ios::binary);if(!file)return false;
             std::ostringstream bytes;bytes<<file.rdbuf();return bytes.str()==expected;
         };
-        m_lastLiveprogRequest=request;m_haveLiveprogRequest=true;
+        m_lastLiveprogRequest=request;m_lastLiveprogRequestId=config.liveprogRequestId;m_haveLiveprogRequest=true;
         result=m_liveprog->submit(request,forceRefresh,std::move(validate));
     } else result=m_liveprog->pump();
-    if(changed || result.state==LiveprogState::Stale){
-        std::cout<<"[LIVEPROG] generation="<<result.generation<<" state="<<static_cast<int>(result.state)<<" source="<<result.sourceHash<<std::endl;
-        if(result.diagnostic.message[0])std::cerr<<"[LIVEPROG] "<<result.diagnostic.message<<std::endl;
-        for(const auto& p:result.parameters)if(p.second!=LIVEPROG_PARAMETER_APPLIED)
-            std::cerr<<"[LIVEPROG] parameter="<<p.first<<" outcome="<<static_cast<int>(p.second)<<std::endl;
+    if(readFailed){result.state=LiveprogState::ReadFailed;result.path=config.liveprogFile;result.sourceHash.clear();result.diagnostic={};result.diagnostic.kind=LIVEPROG_DIAGNOSTIC_INVALID_ARGUMENT;std::strncpy(result.diagnostic.message,"Cannot read source file",sizeof(result.diagnostic.message)-1);}
+    const auto body=LiveprogEventJson(m_controllerSession,GetCurrentProcessId(),0,m_lastLiveprogRequestId,result,m_liveprog->activeGeneration(),m_liveprog->activeHash());
+    if(body!=m_lastProtocol){
+        if(m_protocolSequence==UINT64_MAX)throw std::overflow_error("protocol sequence exhausted");
+        std::cout<<LiveprogEventJson(m_controllerSession,GetCurrentProcessId(),++m_protocolSequence,m_lastLiveprogRequestId,result,m_liveprog->activeGeneration(),m_liveprog->activeHash())<<std::flush;
+        m_lastProtocol=body;
     }
     for(const auto& record:m_liveprog->output().drain())
-        std::cout<<"[LIVEPROG OUTPUT] generation="<<record.generation<<" truncated="<<record.truncated<<" "<<record.text<<std::endl;
+        std::cout<<ScriptOutputJson(m_controllerSession,GetCurrentProcessId(),record,m_liveprog->output().dropped())<<std::flush;
     const auto dropped=m_liveprog->output().dropped();
-    if(dropped!=m_reportedOutputDrops){std::cout<<"[LIVEPROG OUTPUT] dropped="<<dropped<<std::endl;m_reportedOutputDrops=dropped;}
+    if(dropped!=m_reportedOutputDrops){std::cout<<ScriptOutputJson(m_controllerSession,GetCurrentProcessId(),{m_liveprog->activeGeneration(),"",false},dropped);m_reportedOutputDrops=dropped;}
     if(result.state==LiveprogState::Stale)m_haveLiveprogRequest=false;
 }
 

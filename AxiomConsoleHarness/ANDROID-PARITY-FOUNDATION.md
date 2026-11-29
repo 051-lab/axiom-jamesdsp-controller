@@ -96,6 +96,7 @@ cmake -S AxiomConsoleHarness -B build-axiom-console -G Ninja -DCMAKE_BUILD_TYPE=
 cmake --build build-axiom-console --config Release
 ctest --test-dir build-axiom-console -C Release --output-on-failure
 dotnet build AxiomConsoleHarness\AxiomJamesDSPController\AxiomJamesDSPController.csproj -c Release
+set JDSP_NATIVE_PROTOCOL_FIXTURE=%CD%\build-axiom-console\native-protocol-events.jsonl
 dotnet test AxiomConsoleHarness\AxiomJamesDSPController.Tests\AxiomJamesDSPController.Tests.csproj -c Release
 ```
 

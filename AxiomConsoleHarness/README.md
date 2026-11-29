@@ -140,9 +140,10 @@ Release signing remains a separate step documented in
 
 ## Verification
 
-Managed parser/package tests:
+Managed parser/package tests (run native tests first to generate the protocol fixture; execute native commands through `tools/Invoke-OwnedWindowsProcess.ps1`):
 
 ```bat
+set JDSP_NATIVE_PROTOCOL_FIXTURE=%CD%\..\build-axiom-console\native-protocol-events.jsonl
 dotnet test AxiomJamesDSPController.Tests\AxiomJamesDSPController.Tests.csproj -c Release
 ```
 
