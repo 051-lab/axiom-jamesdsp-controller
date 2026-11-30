@@ -143,6 +143,8 @@ Release signing remains a separate step documented in
 Managed parser/package tests (run native tests first to generate the protocol fixture; execute native commands through `tools/Invoke-OwnedWindowsProcess.ps1`):
 
 ```bat
+dotnet build tests\ProcessProbe\ProcessProbe.csproj -c Release --artifacts-path ..\process-probe-artifacts
+set JDSP_PROCESS_PROBE_EXE=%CD%\..\process-probe-artifacts\bin\ProcessProbe\release\ProcessProbe.exe
 set JDSP_NATIVE_PROTOCOL_FIXTURE=%CD%\..\build-axiom-console\native-protocol-events.jsonl
 dotnet test AxiomJamesDSPController.Tests\AxiomJamesDSPController.Tests.csproj -c Release
 ```
@@ -177,3 +179,19 @@ Windows applications
 
 The capture and output endpoints must be different. VB-CABLE is external and
 is not redistributed with this project.
+
+
+## Upgrade data compatibility
+
+The0.2 Local AppData tree is copied through a sibling staging directory into
+`LocalAppData\JamesDSP\Controller`. Whole internal absolute paths in INI/JSON
+(including saved parameter dictionary keys) point to the copied files; external
+paths remain unchanged. The original tree is preserved. The copied legacy INI
+seeds `jamesdsp-controller.ini` before the new tree becomes visible.
+
+An existing destination is authoritative and is never merged or overwritten.
+Migration failure stops startup with an error instead of creating fresh settings.
+Linked folders/files, invalid JSON and colliding rebased keys are rejected.
+Explicit `JAMESDSP_DATA_ROOT`/`AXIOM_DATA_ROOT` and development layouts bypass the
+default migration. Installer cleanup retains the old app-local INI. Local temp-data
+and installer-source tests do not certify an executed upgrade or live audio.

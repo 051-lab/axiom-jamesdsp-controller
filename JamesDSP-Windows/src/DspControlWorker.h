@@ -1,5 +1,6 @@
 #pragma once
 #include "DspConfig.h"
+#include "AudioHealth.h"
 #include <chrono>
 #include <atomic>
 #include <condition_variable>
@@ -16,9 +17,11 @@ public:
     DspControlWorker& operator=(const DspControlWorker&)=delete;
     uint64_t requestReload();
     void requestStatus();
+    bool publishHealth(const AudioHealth& snapshot) noexcept {return m_health.publish(snapshot);}
     // Acknowledges the control attempt, not publication or physical audio.
     bool waitForControl(uint64_t generation,std::chrono::milliseconds timeout);
 private:
+    AudioHealthMailbox m_health;
     DspController& m_controller;
     std::string m_configFile;
     bool m_watch;

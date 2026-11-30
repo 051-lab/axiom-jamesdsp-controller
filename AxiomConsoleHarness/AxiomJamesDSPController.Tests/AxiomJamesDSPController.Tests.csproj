@@ -17,4 +17,8 @@
   <ItemGroup>
     <ProjectReference Include="..\AxiomJamesDSPController.Core\AxiomJamesDSPController.Core.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <None Update="Fixtures\installer-0.2.0.iss" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\installer\AxiomJamesDSPController.iss" Link="Fixtures\installer-current.iss" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>

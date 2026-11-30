@@ -40,7 +40,11 @@ void DspControlWorker::run(){
             {
                 std::unique_lock<std::mutex> lock(m_mutex);
                 if(!first)m_changed.wait_for(lock,std::chrono::milliseconds(100),[this]{return m_stop || m_requested>m_completed || m_status;});
-                if(m_stop)break;
+                if(m_stop){
+                    lock.unlock();AudioHealth health;
+                    if(m_health.take(health))std::cout<<FormatAudioHealth(health)<<std::endl;
+                    break;
+                }
                 const auto nextStamp=stamp(m_configFile);
                 if(m_watch && nextStamp!=configStamp){
                     if(m_requested==(std::numeric_limits<uint64_t>::max)())throw std::overflow_error("watch generation exhausted");
@@ -48,6 +52,8 @@ void DspControlWorker::run(){
                 }
                 generation=m_requested.load();reload=first || generation>m_completed;status=m_status.exchange(false);
             }
+            AudioHealth health;
+            if(m_health.take(health))std::cout<<FormatAudioHealth(health)<<std::endl;
             if(reload){configStamp=stamp(m_configFile);ConfigFile::load(m_configFile,config);}
             auto current=[this,generation,configStamp]{
                 std::lock_guard<std::mutex> lock(m_mutex);

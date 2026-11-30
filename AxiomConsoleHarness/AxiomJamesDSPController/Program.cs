@@ -30,7 +30,11 @@ internal static class Program
         }
 
         ApplicationConfiguration.Initialize();
-        Application.Run(new MainForm());
+        try { Application.Run(new MainForm()); }
+        catch (IOException failure)
+        {
+            MessageBox.Show(failure.Message,"JamesDSP Controller startup failed",MessageBoxButtons.OK,MessageBoxIcon.Error);
+        }
     }
 }
 
@@ -72,7 +76,8 @@ internal sealed record AppPaths(
     string HarnessRoot,
     string DataRoot,
     string ConsoleExe,
-    string BundledEel)
+    string BundledEel,
+    LegacyMigrationResult Migration = LegacyMigrationResult.NoLegacyData)
 {
     public static AppPaths Resolve()
     {
@@ -90,13 +95,14 @@ internal sealed record AppPaths(
                 ? harnessRoot
                 : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "JamesDSP", "Controller");
 
+        var migration = LegacyMigrationResult.NoLegacyData;
         if (!developmentLayout && string.IsNullOrWhiteSpace(explicitData))
         {
             var legacyRoot = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "Axiom",
                 "JamesDSPController");
-            MigrateLegacyData(legacyRoot, dataRoot);
+            migration = LegacyDataMigration.Run(legacyRoot, dataRoot);
         }
 
         var consoleExe = FirstExistingFile(
@@ -115,7 +121,7 @@ internal sealed record AppPaths(
             Path.Combine(harnessRoot, "runtime", "axiom-liveprog-current.eel"))
             ?? Path.Combine(appRoot, "assets", "Liveprog", "axiom_binaural_dsp_v4.1.4.11.eel");
 
-        return new AppPaths(appRoot, harnessRoot, dataRoot, consoleExe, bundledEel);
+        return new AppPaths(appRoot, harnessRoot, dataRoot, consoleExe, bundledEel, migration);
     }
 
     private static string? FindHarnessRoot(string start)
@@ -144,41 +150,6 @@ internal sealed record AppPaths(
         return names.Select(Environment.GetEnvironmentVariable).FirstOrDefault(value => !string.IsNullOrWhiteSpace(value));
     }
 
-    private static void MigrateLegacyData(string legacyRoot, string dataRoot)
-    {
-        if (!Directory.Exists(legacyRoot) || Directory.Exists(dataRoot)) return;
-
-        var stagingRoot = dataRoot + ".migration-" + Guid.NewGuid().ToString("N");
-        try
-        {
-            foreach (var source in Directory.EnumerateFiles(legacyRoot, "*", SearchOption.AllDirectories))
-            {
-                var destination = Path.Combine(stagingRoot, Path.GetRelativePath(legacyRoot, source));
-                Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-                File.Copy(source, destination, overwrite: false);
-            }
-            Directory.Move(stagingRoot, dataRoot);
-        }
-        catch (IOException)
-        {
-            TryDeleteDirectory(stagingRoot);
-        }
-        catch (UnauthorizedAccessException)
-        {
-            TryDeleteDirectory(stagingRoot);
-        }
-    }
-
-    private static void TryDeleteDirectory(string path)
-    {
-        try
-        {
-            if (Directory.Exists(path)) Directory.Delete(path, recursive: true);
-        }
-        catch
-        {
-        }
-    }
 }
 
 internal sealed record DeviceInfo(int Index, string Name, string Id);
@@ -295,6 +266,10 @@ internal sealed class MainForm : Form
 
     private readonly Icon appIcon = LoadAppIcon();
     private Process? processor;
+    private OwnedProcessor? processorOwner;
+    private ProcessorOutputInbox? processorInbox;
+    private long reportedOversizedLines;
+    private readonly System.Windows.Forms.Timer outputTimer = new() { Interval = 100 };
     private string processorSessionId="";
     private readonly NativeLiveprogStatus nativeLiveprogStatus=new();
     private NotifyIcon trayIcon = new();
@@ -392,6 +367,8 @@ internal sealed class MainForm : Form
             saveTimer.Stop();
             SaveConfiguration();
         };
+        outputTimer.Tick += (_, _) => DrainProcessorOutput();
+        outputTimer.Start();
         statusTimer.Tick += (_, _) => UpdateStatus();
         routeMonitorTimer.Tick += (_, _) => MonitorRouteDevices();
         processorRestartTimer.Tick += (_, _) => RestartProcessorAfterFailure();
@@ -400,6 +377,10 @@ internal sealed class MainForm : Form
         NormalizePortableConfigPaths();
         LoadControllerState();
         BuildUi();
+        if(paths.Migration==LegacyMigrationResult.Migrated)
+            AppendLog("Legacy settings copied to " + paths.DataRoot + "; original data preserved.");
+        else if(paths.Migration==LegacyMigrationResult.ExistingDestination)
+            AppendLog("Using existing settings at " + paths.DataRoot + "; legacy data was not merged or overwritten.");
         InitializeTrayIcon();
         RefreshDevices();
         RunFirstRunChecks();
@@ -430,11 +411,12 @@ internal sealed class MainForm : Form
         }
         appClosing = true;
         saveTimer.Stop();
+        outputTimer.Stop();
         statusTimer.Stop();
         routeMonitorTimer.Stop();
         processorRestartTimer.Stop();
         WriteSessionSummary();
-        StopAllProcessors();
+        StopProcessor();
         if (controllerState.RestoreDefaultOnExit) RestorePreviousWindowsDefault();
         trayIcon.Visible = false;
         trayIcon.Dispose();
@@ -1435,7 +1417,13 @@ internal sealed class MainForm : Form
         {
             AutoRouteListeningDevice(restartProcessor: false);
         }
-        StopAllProcessors();
+        StopProcessor();
+        if (processorOwner is not null || CountRunningProcessors() > 0)
+        {
+            AppendLog("Start blocked: another processor is still running. Stop it explicitly before starting.");
+            UpdateStatus();
+            return;
+        }
         SaveConfiguration();
         var capture = captureDevice.SelectedItem as DeviceInfo;
         var output = outputDevice.SelectedItem as DeviceInfo;
@@ -1470,32 +1458,39 @@ internal sealed class MainForm : Form
         if (output is not null) args.Append("-o ").Append(output.Index);
         args.Append(' ').Append("--buffer-ms ").Append(controllerState.BufferMs);
         lastProcessorCommand = consoleExe + " " + args;
-        var nextProcessor = new Process
+        try
         {
-            StartInfo = new ProcessStartInfo(consoleExe, args.ToString())
+            var owned = OwnedProcessor.CreateSuspended(consoleExe, args.ToString(), Path.GetDirectoryName(consoleExe)!);
+            processorOwner = owned;
+            reportedOversizedLines = 0;
+            var inbox = new ProcessorOutputInbox(nextSessionId, owned.Process.Id);
+            processorInbox = inbox;
+            var nextProcessor = owned.Process;
+            nextProcessor.Exited += (_, _) =>
             {
-                WorkingDirectory = Path.GetDirectoryName(consoleExe)!,
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true
-            },
-            EnableRaisingEvents = true
-        };
-        nextProcessor.OutputDataReceived += (_, e) => HandleProcessorOutput(nextProcessor,nextSessionId,e.Data,true);
-        nextProcessor.ErrorDataReceived += (_, e) => HandleProcessorOutput(nextProcessor,nextSessionId,e.Data,false);
-        nextProcessor.Exited += (_, _) => BeginInvoke(() => HandleProcessorExited(nextProcessor));
-        processor = nextProcessor;
-        processorStopRequested = false;
-        ResetHealthCounterBaseline();
-        processor.Start();
-        processorSessionId=nextSessionId;
-        nativeLiveprogStatus.BeginSession(nextSessionId,processor.Id);
-        nativeLiveprogStatus.ExpectRequest(GetValue("LiveProg","requestid",""));
-        processorStartedAt = DateTime.Now;
-        lastAudioPackets = 0;
-        processor.BeginOutputReadLine();
-        processor.BeginErrorReadLine();
+                try { if (!IsDisposed && IsHandleCreated) BeginInvoke(() => HandleProcessorExited(nextProcessor)); }
+                catch (InvalidOperationException) { } // Form shutdown; owner still drains the job.
+            };
+            processor = nextProcessor;
+            processorStopRequested = false;
+            ResetHealthCounterBaseline();
+            processorSessionId = nextSessionId;
+            nativeLiveprogStatus.BeginSession(nextSessionId, nextProcessor.Id);
+            processorInbox?.ExpectRequest(GetValue("LiveProg","requestid",""));
+            nativeLiveprogStatus.ExpectRequest(GetValue("LiveProg", "requestid", ""));
+            processorStartedAt = DateTime.Now;
+            lastAudioPackets = 0;
+            owned.BeginRead(line => inbox.Enqueue(line, true), line => inbox.Enqueue(line, false));
+            owned.Resume();
+        }
+        catch (Exception failure)
+        {
+            StopProcessor();
+            processorFailureState = "Processor startup failed: " + failure.Message;
+            AppendLog(processorFailureState);
+            UpdateStatus();
+            return;
+        }
         processorFailureState = automaticRestart
             ? $"Processor recovered after automatic restart {unexpectedExitCount}/3."
             : "";
@@ -1505,28 +1500,35 @@ internal sealed class MainForm : Form
 
     private void StopProcessor()
     {
-        nativeLiveprogStatus.EndSession();processorSessionId="";
+        nativeLiveprogStatus.EndSession();processorSessionId="";processorInbox=null;
         processorStopRequested = true;
         processorRestartPending = false;
         processorRestartTimer.Stop();
         processorFailureState = "";
         try
         {
-            if (processor is { HasExited: false })
+            if (processorOwner is not null)
             {
-                processor.Kill(true);
-                processor.WaitForExit(1500);
+                if (!processorOwner.StopAndWait(TimeSpan.FromSeconds(2)))
+                    throw new TimeoutException("Owned processor job did not drain; restart blocked.");
+                processorOwner.Dispose();
+                processorOwner = null;
             }
+            processor = null;
         }
-        catch { }
-        processor = null;
+        catch (Exception failure)
+        {
+            processorFailureState = "Processor cleanup failed: " + failure.Message;
+            AppendLog(processorFailureState);
+        }
         processorStartedAt = DateTime.MinValue;
         UpdateStatus();
     }
 
     private void StopAllProcessors()
     {
-        nativeLiveprogStatus.EndSession();processorSessionId="";
+        StopProcessor();
+        nativeLiveprogStatus.EndSession();processorSessionId="";processorInbox=null;
         processorStopRequested = true;
         processorRestartPending = false;
         processorRestartTimer.Stop();
@@ -1556,7 +1558,7 @@ internal sealed class MainForm : Form
     private void HandleProcessorExited(Process exitedProcessor)
     {
         if (processor != exitedProcessor) return;
-        nativeLiveprogStatus.EndSession();processorSessionId="";
+        nativeLiveprogStatus.EndSession();processorSessionId="";processorInbox=null;
 
         int exitCode;
         try
@@ -1568,6 +1570,20 @@ internal sealed class MainForm : Form
             exitCode = -1;
         }
 
+        try
+        {
+            if (processorOwner is not null && !processorOwner.StopAndWait(TimeSpan.FromSeconds(2)))
+                throw new TimeoutException("Owned descendants remain; automatic restart blocked.");
+            processorOwner?.Dispose();
+            processorOwner = null;
+        }
+        catch (Exception failure)
+        {
+            processorFailureState = "Processor cleanup failed: " + failure.Message;
+            AppendLog(processorFailureState);
+            UpdateStatus();
+            return;
+        }
         processor = null;
         processorStartedAt = DateTime.MinValue;
         lastAudioPackets = 0;
@@ -1928,7 +1944,7 @@ internal sealed class MainForm : Form
                     ? "capture/source and processed output"
                     : !capturePresent ? "capture/source" : "processed output";
                 SetRouteEvent($"Waiting for saved {missing} endpoint to reconnect.");
-                if (restartAfterRouteRecovery) StopAllProcessors();
+                if (restartAfterRouteRecovery) StopProcessor();
             }
 
             if (fingerprint != lastDeviceFingerprint)
@@ -2352,8 +2368,9 @@ internal sealed class MainForm : Form
         }
         var previousRequest=GetValue("LiveProg","requestid","");
         var request=Guid.NewGuid().ToString("N");SetValue("LiveProg","requestid",request);
+        processorInbox?.ExpectRequest(request);
         try{WriteTextIfChanged(configPath,BuildConfigText());}
-        catch{SetValue("LiveProg","requestid",previousRequest);throw;}
+        catch{SetValue("LiveProg","requestid",previousRequest);processorInbox?.ExpectRequest(previousRequest);throw;}
         nativeLiveprogStatus.ExpectRequest(request);
         SaveControllerState();
     }
@@ -3556,13 +3573,22 @@ internal sealed class MainForm : Form
         RefreshSetupStatus();
     }
 
-    private void HandleProcessorOutput(Process owner,string session,string? line,bool stdout)
+    private void DrainProcessorOutput()
     {
-        if(string.IsNullOrWhiteSpace(line) || IsDisposed || Disposing)return;
-        if(InvokeRequired){try{BeginInvoke(()=>HandleProcessorOutput(owner,session,line,stdout));}catch(InvalidOperationException){}return;}
-        if(processor!=owner || processorSessionId!=session)return;
-        if(stdout && nativeLiveprogStatus.Accept(session,line))UpdateStatus();
-        AppendLog(line,stdout);
+        var batch = processorInbox?.Drain();
+        if (batch is null) return;
+        var oversized = processorOwner?.OversizedLines ?? 0;
+        if (oversized > reportedOversizedLines)
+        {
+            AppendLog($"[OUTPUT] {oversized-reportedOversizedLines} oversized records discarded.",false);
+            reportedOversizedLines=oversized;
+        }
+        if (batch.Protocol is not null && nativeLiveprogStatus.Accept(processorSessionId,batch.Protocol)) UpdateStatus();
+        if (batch.CaptureFormat is not null) AppendLog(batch.CaptureFormat);
+        if (batch.RenderFormat is not null) AppendLog(batch.RenderFormat);
+        if (batch.Health is not null) AppendLog(batch.Health);
+        foreach (var line in batch.Logs) AppendLog(line.Text,line.ParseHealth);
+        if (batch.Dropped>0) AppendLog($"[OUTPUT] {batch.Dropped} log lines dropped while the display was busy.",false);
     }
 
     private void AppendLog(string? line,bool parseHealth=true)
@@ -3574,6 +3600,10 @@ internal sealed class MainForm : Form
             return;
         }
         if(parseHealth)UpdateProcessorHealth(line);
+        const int maximumLogCharacters = 131072;
+        if (line.Length > 65536) line = line[..65536];
+        var excess = logBox.TextLength + line.Length + Environment.NewLine.Length - maximumLogCharacters;
+        if (excess > 0) { logBox.Select(0,excess); logBox.SelectedText=""; }
         logBox.AppendText(line + Environment.NewLine);
     }
 

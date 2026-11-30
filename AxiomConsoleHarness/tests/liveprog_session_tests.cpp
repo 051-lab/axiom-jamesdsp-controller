@@ -10,6 +10,7 @@
 #include <memory>
 #include <future>
 #include <limits>
+#include <sstream>
 
 #define REQUIRE(x) do { if(!(x)) { std::cerr << __LINE__ << ": " << #x << '\n'; std::exit(1); } } while(0)
 static const char *gainSource="@init\ngain=.5; history=0;\n@slider\ncoefficient=gain;\n@block\nactive_gain=coefficient;\n@sample\nhistory+=1;spl0*=active_gain;spl1*=active_gain;";
@@ -119,14 +120,19 @@ int main(int argc,char**) {
         write("@sample\nspl0=;");controller.applyConfig(config);output(d.get(),.25f);
         const auto ini=path.string()+".ini";
         write(gainSource);REQUIRE(ConfigFile::save(ini,config));
+        std::ostringstream healthOutput;auto originalOutput=std::cout.rdbuf(healthOutput.rdbuf());
         {
             DspControlWorker worker(controller,ini,false);
+            AudioHealth health;health.processedFrames=123456;health.packets=7;
+            REQUIRE(worker.publishHealth(health));
             JLimiterSetEnabled(d.get(),0);output(d.get(),.5f);
             write("@init\ng=.125;\n@slider\nc=g;\n@block\na=c;\n@sample\nspl0*=a;spl1*=a;");
             const auto generation=worker.requestReload();
             REQUIRE(worker.waitForControl(generation,std::chrono::seconds(5)));
             JLimiterSetEnabled(d.get(),0);output(d.get(),.125f);
         }
+        std::cout.rdbuf(originalOutput);
+        REQUIRE(healthOutput.str().find("[AUDIO] frames=123456 dropped=0 silent=0 packets=7")!=std::string::npos);
         std::filesystem::remove(ini);
         std::filesystem::remove(path);
     }

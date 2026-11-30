@@ -77,44 +77,6 @@ static std::string g_configFile;
 static bool g_watchConfig = false;
 static int g_bufferMs = 100;
 
-static void PrintAudioHealth(
-    uint64_t processedFrames,
-    uint64_t droppedFrames,
-    uint64_t silentFrames,
-    uint64_t packets,
-    uint64_t conversionErrors,
-    uint64_t captureDiscontinuities,
-    uint64_t renderStarvations,
-    uint64_t renderErrors,
-    uint64_t dspCalls,
-    uint64_t dspTotalMicros,
-    uint64_t dspMaxMicros,
-    uint64_t dspDeadlineMisses,
-    uint64_t dspCriticalStalls,
-    UINT32 minRenderPadding,
-    UINT32 maxRenderPadding,
-    UINT32 renderBufferFrames) {
-    uint64_t dspAvgMicros = dspCalls > 0 ? dspTotalMicros / dspCalls : 0;
-    UINT32 reportedMinPadding = minRenderPadding == UINT32_MAX ? 0 : minRenderPadding;
-    std::cout << "[AUDIO] frames=" << processedFrames
-              << " dropped=" << droppedFrames
-              << " silent=" << silentFrames
-              << " packets=" << packets
-              << " conversionErrors=" << conversionErrors
-              << " discontinuities=" << captureDiscontinuities
-              << " renderStarvations=" << renderStarvations
-              << " renderErrors=" << renderErrors
-              << " dspAvgUs=" << dspAvgMicros
-              << " dspMaxUs=" << dspMaxMicros
-              << " dspCalls=" << dspCalls
-              << " dspDeadlineMisses=" << dspDeadlineMisses
-              << " dspCriticalStalls=" << dspCriticalStalls
-              << " paddingMin=" << reportedMinPadding
-              << " paddingMax=" << maxRenderPadding
-              << " bufferFrames=" << renderBufferFrames
-              << std::endl;
-}
-
 static bool IsFloatFormat(const WAVEFORMATEX* format) {
     if (!format) return false;
     if (format->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) return true;
@@ -279,7 +241,6 @@ static bool ConvertFromFloat(const std::vector<float>& input, UINT32 frames, con
 // Console handler for Ctrl+C
 BOOL WINAPI ConsoleHandler(DWORD signal) {
     if (signal == CTRL_C_EVENT || signal == CTRL_BREAK_EVENT) {
-        std::cout << "\n[INFO] Stopping..." << std::endl;
         g_running = false;
         return TRUE;
     }
@@ -793,6 +754,7 @@ void AudioProcessingLoop(IMMDevice* captureDevice, IMMDevice* renderDevice) {
         if (!initDsp(captureFormat->nSamplesPerSec, dspBlockSize)) goto cleanup;
         
         // Initial control preparation finishes before streams start.
+        std::cout << "[INFO] Starting processor control and audio." << std::endl;
         try {controlWorker=std::make_unique<DspControlWorker>(*g_controller,g_configFile,g_watchConfig);}
         catch(const std::exception& error){std::cerr<<"[CONTROL] Startup failed: "<<error.what()<<std::endl;goto cleanup;}
     }
@@ -817,7 +779,6 @@ void AudioProcessingLoop(IMMDevice* captureDevice, IMMDevice* renderDevice) {
     captureClient->Start();
     renderClient->Start();
     
-    std::cout << "\n[INFO] Processing started. Press R=reload, S=status, Q=quit\n" << std::endl;
     
     uint64_t processedFrames = 0;
     uint64_t droppedFrames = 0;
@@ -846,23 +807,23 @@ void AudioProcessingLoop(IMMDevice* captureDevice, IMMDevice* renderDevice) {
         // Check for status request
         if (g_showStatus.exchange(false)) {
             controlWorker->requestStatus();
-            PrintAudioHealth(
+            controlWorker->publishHealth({
                 processedFrames, droppedFrames, silentFrames, packets, conversionErrors,
                 captureDiscontinuities, renderStarvations, renderErrors,
                 dspCalls, dspTotalMicros, dspMaxMicros,
                 dspDeadlineMisses, dspCriticalStalls,
-                minRenderPadding, maxRenderPadding, renderBufferFrames);
+                minRenderPadding, maxRenderPadding, renderBufferFrames});
         }
 
         ULONGLONG now = GetTickCount64();
         if (now - lastHealthLog >= 5000) {
             lastHealthLog = now;
-            PrintAudioHealth(
+            controlWorker->publishHealth({
                 processedFrames, droppedFrames, silentFrames, packets, conversionErrors,
                 captureDiscontinuities, renderStarvations, renderErrors,
                 dspCalls, dspTotalMicros, dspMaxMicros,
                 dspDeadlineMisses, dspCriticalStalls,
-                minRenderPadding, maxRenderPadding, renderBufferFrames);
+                minRenderPadding, maxRenderPadding, renderBufferFrames});
         }
         
         // Wait for capture event
@@ -991,7 +952,6 @@ void AudioProcessingLoop(IMMDevice* captureDevice, IMMDevice* renderDevice) {
         }
     }
     
-    std::cout << "\n[INFO] Stopping..." << std::endl;
     
     captureClient->Stop();
     renderClient->Stop();
@@ -1002,6 +962,7 @@ void AudioProcessingLoop(IMMDevice* captureDevice, IMMDevice* renderDevice) {
     
 cleanup:
     controlWorker.reset(); // Stop producers and join control before freeing DSP state.
+    std::cout << "[INFO] Processor stopped." << std::endl;
     cleanupDsp();
     if (mmcssHandle) AvRevertMmThreadCharacteristics(mmcssHandle);
     if (captureEvent) CloseHandle(captureEvent);

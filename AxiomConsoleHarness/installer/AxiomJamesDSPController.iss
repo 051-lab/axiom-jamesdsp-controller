@@ -13,6 +13,8 @@ AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 DefaultDirName={autopf}\JamesDSP Controller
+UsePreviousAppDir=yes
+AppMutex=Local\JamesDSPController.SingleInstance,Local\AxiomJamesDSPController.SingleInstance
 DefaultGroupName=JamesDSP
 DisableProgramGroupPage=yes
 OutputDir=..\dist\installer
@@ -52,7 +54,6 @@ Type: files; Name: "{app}\AxiomJamesDSPController.runtimeconfig.json"
 Type: files; Name: "{app}\AxiomJamesDSPController.Core.dll"
 Type: files; Name: "{app}\AxiomJamesDSPConsole.exe"
 Type: files; Name: "{app}\Launch Axiom JamesDSP Controller.cmd"
-Type: files; Name: "{app}\axiom-liveprog-test.ini"
 Type: files; Name: "{autodesktop}\Axiom JamesDSP Controller.lnk"
 Type: files; Name: "{commonstartup}\Axiom JamesDSP Controller.lnk"
 Type: files; Name: "{group}\Axiom JamesDSP Controller.lnk"
