@@ -1882,18 +1882,34 @@ internal sealed class MainForm : Form
     {
         try
         {
-            using var process = Process.Start(new ProcessStartInfo(consoleExe, "--list-devices-json")
+            using var helper = OwnedProcessor.CreateSuspended(consoleExe, "--list-devices-json",
+                Path.GetDirectoryName(consoleExe)!);
+            var stdout = new StringBuilder();
+            var stderr = new StringBuilder();
+            var stdoutOverflow = false;
+            helper.BeginRead(line =>
             {
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true
+                if (line.Length + stdout.Length < 65536)
+                    stdout.AppendLine(line);
+                else
+                    stdoutOverflow = true;
+            }, line =>
+            {
+                if (line.Length + stderr.Length < 4096)
+                    stderr.AppendLine(line);
             });
-            var json = process?.StandardOutput.ReadToEnd() ?? "";
-            var stderr = process?.StandardError.ReadToEnd() ?? "";
-            process?.WaitForExit(3000);
-            if (!string.IsNullOrWhiteSpace(stderr)) AppendLog(stderr.Trim());
-            using var doc = JsonDocument.Parse(json);
+            var elapsed = Stopwatch.StartNew();
+            helper.Resume();
+            var timeout = TimeSpan.FromSeconds(3);
+            if (!helper.Process.WaitForExit((int)timeout.TotalMilliseconds) ||
+                !helper.ReaderCompletion.Wait(timeout > elapsed.Elapsed ? timeout - elapsed.Elapsed : TimeSpan.Zero))
+                throw new TimeoutException("The processor did not finish listing audio endpoints.");
+            if (helper.LifecycleError is { } readFailure) throw readFailure;
+            if (stderr.Length > 0) AppendLog(stderr.ToString().Trim(), false);
+            if (helper.Process.ExitCode != 0 || helper.OversizedLines != 0 || stdoutOverflow)
+                throw new IOException("The processor could not return a complete audio endpoint list.");
+
+            using var doc = JsonDocument.Parse(stdout.ToString());
             if (requireEndpointIdRouting &&
                 (!doc.RootElement.TryGetProperty("endpointIdRouting", out var capability) ||
                  capability.ValueKind != JsonValueKind.True))

@@ -1,6 +1,7 @@
 param(
     [string]$OutputRoot = "",
-    [switch]$Zip
+    [switch]$Zip,
+    [string]$SourceRevisionId = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -16,7 +17,17 @@ if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
 
 $package = Join-Path $OutputRoot "JamesDSPController-win-x64"
 $publish = Join-Path $OutputRoot ".publish"
-$artifacts = Join-Path $env:TEMP "jamesdsp-controller-publish-artifacts"
+$artifacts = Join-Path $OutputRoot ".publish-artifacts"
+
+$git = Get-Command git -ErrorAction SilentlyContinue
+$checkoutRevision = if ($git) { (& $git.Source -C $repo rev-parse --verify HEAD 2>$null | Out-String).Trim() }
+if ([string]::IsNullOrWhiteSpace($SourceRevisionId)) { $SourceRevisionId = $checkoutRevision }
+if ($SourceRevisionId -notmatch '^[0-9a-f]{40}$') {
+    throw "Could not identify the controller source. For a WSL worktree pass -SourceRevisionId from git rev-parse HEAD."
+}
+if ($checkoutRevision -and $checkoutRevision -ne $SourceRevisionId) {
+    throw "SourceRevisionId does not match the controller checkout."
+}
 
 Push-Location $env:TEMP
 try {
@@ -38,6 +49,7 @@ dotnet publish $project `
     -c Release `
     -r win-x64 `
     --self-contained true `
+    "-p:SourceRevisionId=$SourceRevisionId" `
     -p:PublishSingleFile=false `
     -p:DebugType=None `
     -p:DebugSymbols=false `
@@ -74,4 +86,5 @@ if ($Zip) {
 }
 
 Remove-Item $publish -Recurse -Force
+Remove-Item $artifacts -Recurse -Force
 Write-Host "Created package: $package"
