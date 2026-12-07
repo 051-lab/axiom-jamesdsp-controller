@@ -20,7 +20,15 @@ $publish = Join-Path $OutputRoot ".publish"
 $artifacts = Join-Path $OutputRoot ".publish-artifacts"
 
 $git = Get-Command git -ErrorAction SilentlyContinue
-$checkoutRevision = if ($git) { (& $git.Source -C $repo rev-parse --verify HEAD 2>$null | Out-String).Trim() }
+$checkoutRevision = ""
+if ($git) {
+    try { $checkoutRevision = (& $git.Source -C $repo rev-parse --verify HEAD 2>$null | Out-String).Trim() }
+    catch {
+        if ([string]::IsNullOrWhiteSpace($SourceRevisionId)) {
+            throw "Native Git could not read the checkout. For a WSL worktree pass -SourceRevisionId from git rev-parse HEAD."
+        }
+    }
+}
 if ([string]::IsNullOrWhiteSpace($SourceRevisionId)) { $SourceRevisionId = $checkoutRevision }
 if ($SourceRevisionId -notmatch '^[0-9a-f]{40}$') {
     throw "Could not identify the controller source. For a WSL worktree pass -SourceRevisionId from git rev-parse HEAD."
