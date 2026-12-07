@@ -403,6 +403,34 @@ void ListDevices(EDataFlow flow) {
     enumerator->Release();
 }
 
+static IMMDevice* GetActiveRenderDeviceById(const char* id) {
+    const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, id, -1, nullptr, 0);
+    if (length <= 1) return nullptr;
+    std::wstring wideId(length, L'\0');
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, id, -1, wideId.data(), length))
+        return nullptr;
+
+    IMMDeviceEnumerator* enumerator = nullptr;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+        IID_PPV_ARGS(&enumerator)))) return nullptr;
+
+    IMMDevice* device = nullptr;
+    const auto result = enumerator->GetDevice(wideId.c_str(), &device);
+    enumerator->Release();
+    if (FAILED(result) || !device) return nullptr;
+
+    DWORD state = 0;
+    EDataFlow flow = eAll;
+    IMMEndpoint* endpoint = nullptr;
+    const bool valid = SUCCEEDED(device->GetState(&state)) && state == DEVICE_STATE_ACTIVE
+        && SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&endpoint)))
+        && SUCCEEDED(endpoint->GetDataFlow(&flow)) && flow == eRender;
+    if (endpoint) endpoint->Release();
+    if (valid) return device;
+    device->Release();
+    return nullptr;
+}
+
 std::string JsonEscape(const std::wstring& value) {
     if (value.empty()) return "";
     int size = WideCharToMultiByte(CP_UTF8, 0, value.c_str(), -1, nullptr, 0, nullptr, nullptr);
@@ -440,7 +468,7 @@ int ListDevicesJson(EDataFlow flow) {
     }
 
     enumerator->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, &collection);
-    std::cout << "{\"devices\":[";
+    std::cout << "{\"endpointIdRouting\":true,\"devices\":[";
     if (collection) {
         UINT count = 0;
         collection->GetCount(&count);
@@ -980,6 +1008,8 @@ int main(int argc, char* argv[]) {
     // Parse args
     int selectedCapture = -1;
     int selectedOutput = -1;
+    const char* captureEndpointId = nullptr;
+    const char* outputEndpointId = nullptr;
     g_configFile = ConfigFile::getDefaultPath();
     
     for (int i = 1; i < argc; i++) {
@@ -988,6 +1018,14 @@ int main(int argc, char* argv[]) {
         }
         else if ((strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--output") == 0) && i + 1 < argc) {
             selectedOutput = atoi(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--input-id") == 0 || strcmp(argv[i], "--output-id") == 0) {
+            const bool input = strcmp(argv[i], "--input-id") == 0;
+            if (i + 1 == argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
+                std::cerr << "[ERROR] Expected a render endpoint ID." << std::endl;
+                return 1;
+            }
+            (input ? captureEndpointId : outputEndpointId) = argv[++i];
         }
         else if ((strcmp(argv[i], "-c") == 0 || strcmp(argv[i], "--config") == 0) && i + 1 < argc) {
             g_configFile = argv[++i];
@@ -1016,6 +1054,8 @@ int main(int argc, char* argv[]) {
             std::cout << "Options:" << std::endl;
             std::cout << "  -i, --input <idx>    Capture/source render endpoint index" << std::endl;
             std::cout << "  -o, --output <idx>   Processed output device index" << std::endl;
+            std::cout << "  --input-id <id>      Select an active source endpoint by ID" << std::endl;
+            std::cout << "  --output-id <id>     Select an active output endpoint by ID" << std::endl;
             std::cout << "  -c, --config <file>  Config file path" << std::endl;
             std::cout << "  --watch-config       Reload config automatically when it changes" << std::endl;
             std::cout << "  --buffer-ms <ms>     Shared WASAPI buffer target, 20-200 ms" << std::endl;
@@ -1037,11 +1077,12 @@ int main(int argc, char* argv[]) {
     ListDevices(eRender);
     
     // Get capture/source render endpoint.
-    IMMDevice* captureDevice = selectedCapture >= 0
-        ? GetDeviceByIndex(eRender, selectedCapture)
-        : GetDefaultDevice(eRender, eConsole);
+    IMMDevice* captureDevice = captureEndpointId
+        ? GetActiveRenderDeviceById(captureEndpointId)
+        : (selectedCapture >= 0 ? GetDeviceByIndex(eRender, selectedCapture) : GetDefaultDevice(eRender, eConsole));
     if (!captureDevice) {
-        std::cerr << "[ERROR] No capture device" << std::endl;
+        std::cerr << (captureEndpointId ? "[ERROR] Requested source endpoint is unavailable."
+                                       : "[ERROR] No capture device") << std::endl;
         CoUninitialize();
         return 1;
     }
@@ -1060,58 +1101,77 @@ int main(int argc, char* argv[]) {
     
     // Get output device
     IMMDevice* renderDevice = nullptr;
-    IMMDeviceEnumerator* enumerator = nullptr;
-    IMMDeviceCollection* collection = nullptr;
-    
-    CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-        __uuidof(IMMDeviceEnumerator), (void**)&enumerator);
-    
-    if (enumerator) {
-        enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &collection);
-        
-        if (collection) {
-            UINT count;
-            collection->GetCount(&count);
-            
-            LPWSTR captureId;
-            captureDevice->GetId(&captureId);
-            
-            if (selectedOutput >= 0 && (UINT)selectedOutput < count) {
-                collection->Item(selectedOutput, &renderDevice);
-                
-                LPWSTR id;
-                renderDevice->GetId(&id);
-                if (wcscmp(id, captureId) == 0) {
-                    std::cerr << "[ERROR] Output same as capture" << std::endl;
-                    renderDevice->Release();
-                    renderDevice = nullptr;
-                }
-                CoTaskMemFree(id);
-            } else {
-                // Auto-select first non-capture device
-                for (UINT i = 0; i < count; i++) {
-                    IMMDevice* dev;
-                    collection->Item(i, &dev);
+    if (outputEndpointId) {
+        renderDevice = GetActiveRenderDeviceById(outputEndpointId);
+        if (renderDevice) {
+            LPWSTR captureId = nullptr;
+            LPWSTR renderId = nullptr;
+            const bool distinct = SUCCEEDED(captureDevice->GetId(&captureId))
+                && SUCCEEDED(renderDevice->GetId(&renderId))
+                && _wcsicmp(captureId, renderId) != 0;
+            CoTaskMemFree(captureId);
+            CoTaskMemFree(renderId);
+            if (!distinct) {
+                renderDevice->Release();
+                renderDevice = nullptr;
+            }
+        }
+    } else {
+        IMMDeviceEnumerator* enumerator = nullptr;
+        IMMDeviceCollection* collection = nullptr;
+
+        CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+            __uuidof(IMMDeviceEnumerator), (void**)&enumerator);
+
+        if (enumerator) {
+            enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &collection);
+
+            if (collection) {
+                UINT count;
+                collection->GetCount(&count);
+
+                LPWSTR captureId;
+                captureDevice->GetId(&captureId);
+
+                if (selectedOutput >= 0 && (UINT)selectedOutput < count) {
+                    collection->Item(selectedOutput, &renderDevice);
+
                     LPWSTR id;
-                    dev->GetId(&id);
-                    if (wcscmp(id, captureId) != 0) {
-                        renderDevice = dev;
-                        CoTaskMemFree(id);
-                        break;
+                    renderDevice->GetId(&id);
+                    if (wcscmp(id, captureId) == 0) {
+                        std::cerr << "[ERROR] Output same as capture" << std::endl;
+                        renderDevice->Release();
+                        renderDevice = nullptr;
                     }
                     CoTaskMemFree(id);
-                    dev->Release();
+                } else {
+                    // Auto-select first non-capture device
+                    for (UINT i = 0; i < count; i++) {
+                        IMMDevice* dev;
+                        collection->Item(i, &dev);
+                        LPWSTR id;
+                        dev->GetId(&id);
+                        if (wcscmp(id, captureId) != 0) {
+                            renderDevice = dev;
+                            CoTaskMemFree(id);
+                            break;
+                        }
+                        CoTaskMemFree(id);
+                        dev->Release();
+                    }
                 }
+
+                CoTaskMemFree(captureId);
+                collection->Release();
             }
-            
-            CoTaskMemFree(captureId);
-            collection->Release();
+            enumerator->Release();
         }
-        enumerator->Release();
+
     }
-    
+
     if (!renderDevice) {
-        std::cerr << "[ERROR] No output device. Use -o <index>" << std::endl;
+        std::cerr << (outputEndpointId ? "[ERROR] Requested output endpoint is unavailable or matches the source."
+                                      : "[ERROR] No output device. Use -o <index>") << std::endl;
         captureDevice->Release();
         CoUninitialize();
         return 1;

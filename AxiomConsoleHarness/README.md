@@ -195,3 +195,18 @@ Linked folders/files, invalid JSON and colliding rebased keys are rejected.
 Explicit `JAMESDSP_DATA_ROOT`/`AXIOM_DATA_ROOT` and development layouts bypass the
 default migration. Installer cleanup retains the old app-local INI. Local temp-data
 and installer-source tests do not certify an executed upgrade or live audio.
+
+### Keep a studio listening route
+
+In Routing, select **Keep selected route**, choose VB-CABLE as the source, and
+select your audio interface or DAC as the processed output. If a saved endpoint
+disconnects, the selection waits for that endpoint to return. Choose another
+device explicitly if you want to switch. Loading an effects profile keeps the
+selected route. Stop and start the processor after changing a running route.
+
+With this option selected, use **Set Windows Source Default** only when you
+want to change the Windows default. You can also direct individual playback
+apps to VB-CABLE from Windows. Keep FL Studio on the interface's native ASIO
+driver for direct recording and monitoring. The controller's processed path
+uses shared Windows playback. Pair this controller build with its matching
+processor, which accepts endpoint IDs at launch.

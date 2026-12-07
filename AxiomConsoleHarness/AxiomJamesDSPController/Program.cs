@@ -554,12 +554,6 @@ internal sealed class MainForm : Form
             controllerState.AutoStartProcessor = value;
             SaveControllerState();
         }));
-        lifecycle.Controls.Add(StateCheckBox("Follow listening device", controllerState.AutoFollowListeningDevice, value =>
-        {
-            controllerState.AutoFollowListeningDevice = value;
-            SaveControllerState();
-            if (value) AutoRouteListeningDevice(restartProcessor: IsProcessorRunning());
-        }));
         lifecycle.Controls.Add(StateCheckBox("Restore previous output on exit", controllerState.RestoreDefaultOnExit, value =>
         {
             controllerState.RestoreDefaultOnExit = value;
@@ -636,18 +630,25 @@ internal sealed class MainForm : Form
 
         var sourceRow = Row();
         captureDevice = new ComboBox { Width = 520, DropDownStyle = ComboBoxStyle.DropDownList };
-        captureDevice.SelectedIndexChanged += (_, _) => { if (!suppressUiEvents) SaveSelectedRoute(); };
+        captureDevice.SelectedIndexChanged += (_, _) => { if (!suppressUiEvents) OnRouteSelectionChanged(); };
         sourceRow.Controls.Add(Label("Capture/source endpoint"));
         sourceRow.Controls.Add(captureDevice);
         panel.Controls.Add(sourceRow);
 
         var row = Row();
         outputDevice = new ComboBox { Width = 520, DropDownStyle = ComboBoxStyle.DropDownList };
-        outputDevice.SelectedIndexChanged += (_, _) => { if (!suppressUiEvents) SaveSelectedRoute(); };
+        outputDevice.SelectedIndexChanged += (_, _) => { if (!suppressUiEvents) OnRouteSelectionChanged(); };
         var refreshButton = Button("Refresh Devices", (_, _) => RefreshDevices());
         row.Controls.Add(Label("Processed output endpoint"));
         row.Controls.Add(outputDevice);
         row.Controls.Add(refreshButton);
+        row.Controls.Add(StateCheckBox("Keep selected route", !controllerState.AutoFollowListeningDevice, keep =>
+        {
+            controllerState.AutoFollowListeningDevice = !keep;
+            SaveControllerState();
+            if (keep) RefreshDevices();
+            else AutoRouteListeningDevice(restartProcessor: IsProcessorRunning());
+        }));
         panel.Controls.Add(row);
 
         var latencyRow = Row();
@@ -1435,6 +1436,14 @@ internal sealed class MainForm : Form
             return;
         }
 
+        var currentDevices = EnumerateDevices(requireEndpointIdRouting: true);
+        if (currentDevices is null) return;
+        if (!DeviceIdExists(currentDevices, capture!.Id) || !DeviceIdExists(currentDevices, output!.Id))
+        {
+            AppendLog("Start blocked: the selected route is unavailable. Refresh devices or wait for it to reconnect.");
+            return;
+        }
+
         var scriptError = ValidateLiveProgScript(GetValue("LiveProg", "file", ""));
         if (scriptError is not null)
         {
@@ -1454,8 +1463,8 @@ internal sealed class MainForm : Form
         var args = new StringBuilder();
         args.Append("--controller-session ").Append(nextSessionId).Append(" --watch-config ");
         args.Append("-c ").Append(Quote(configPath)).Append(' ');
-        if (capture is not null) args.Append("-i ").Append(capture.Index).Append(' ');
-        if (output is not null) args.Append("-o ").Append(output.Index);
+        args.Append("--input-id ").Append(Quote(capture!.Id)).Append(' ');
+        args.Append("--output-id ").Append(Quote(output!.Id));
         args.Append(' ').Append("--buffer-ms ").Append(controllerState.BufferMs);
         lastProcessorCommand = consoleExe + " " + args;
         try
@@ -1646,15 +1655,16 @@ internal sealed class MainForm : Form
             SelectDevice(outputDevice, selectedOutput.Index, outputDevice.SelectedIndex);
         }
 
-        if (outputDevice.SelectedItem is not DeviceInfo output
+        if (controllerState.AutoFollowListeningDevice &&
+            (outputDevice.SelectedItem is not DeviceInfo output
             || IsVirtualSource(output)
-            || captureDevice.SelectedItem is DeviceInfo capture && output.Id == capture.Id)
+            || captureDevice.SelectedItem is DeviceInfo capture && output.Id == capture.Id))
         {
             SelectPreferredPhysicalOutput(outputDevice);
         }
 
         SaveSelectedRoute();
-        SetWindowsDefaultToCapture();
+        if (controllerState.AutoFollowListeningDevice) SetWindowsDefaultToCapture();
         SetRouteEvent("Route preset applied: VB-CABLE source -> selected processed output.");
     }
 
@@ -1663,7 +1673,7 @@ internal sealed class MainForm : Form
         SelectDeviceByName(captureDevice, "Steam Streaming Speakers");
         SelectDeviceByName(outputDevice, "Realtek");
         SaveSelectedRoute();
-        SetWindowsDefaultToCapture();
+        if (controllerState.AutoFollowListeningDevice) SetWindowsDefaultToCapture();
         SetRouteEvent("Route preset applied: Steam Streaming Speakers -> Realtek.");
     }
 
@@ -1672,7 +1682,7 @@ internal sealed class MainForm : Form
         SelectDeviceByName(captureDevice, "Steam Streaming Speakers");
         SelectDeviceByName(outputDevice, "EarPods");
         SaveSelectedRoute();
-        SetWindowsDefaultToCapture();
+        if (controllerState.AutoFollowListeningDevice) SetWindowsDefaultToCapture();
         SetRouteEvent("Route preset applied: Steam Streaming Speakers -> EarPods.");
     }
 
@@ -1831,7 +1841,7 @@ internal sealed class MainForm : Form
             }
             else
             {
-                SelectDevice(captureDevice, savedCaptureId, savedCapture, 0);
+                RestoreRouteDevice(captureDevice, savedCaptureId, savedCapture, 0);
             }
 
             if (string.IsNullOrWhiteSpace(savedOutputId))
@@ -1840,7 +1850,7 @@ internal sealed class MainForm : Form
             }
             else
             {
-                SelectDevice(outputDevice, savedOutputId, savedOutput, 0);
+                RestoreRouteDevice(outputDevice, savedOutputId, savedOutput, 0);
             }
             SelectLatencyMode(controllerState.BufferMs);
         }
@@ -1868,7 +1878,7 @@ internal sealed class MainForm : Form
         }
     }
 
-    private List<DeviceInfo>? EnumerateDevices()
+    private List<DeviceInfo>? EnumerateDevices(bool requireEndpointIdRouting = false)
     {
         try
         {
@@ -1884,6 +1894,13 @@ internal sealed class MainForm : Form
             process?.WaitForExit(3000);
             if (!string.IsNullOrWhiteSpace(stderr)) AppendLog(stderr.Trim());
             using var doc = JsonDocument.Parse(json);
+            if (requireEndpointIdRouting &&
+                (!doc.RootElement.TryGetProperty("endpointIdRouting", out var capability) ||
+                 capability.ValueKind != JsonValueKind.True))
+            {
+                AppendLog("Start blocked: use the processor bundled with this controller. It must support endpoint IDs.");
+                return null;
+            }
             var devices = new List<DeviceInfo>();
             foreach (var item in doc.RootElement.GetProperty("devices").EnumerateArray())
             {
@@ -1953,8 +1970,8 @@ internal sealed class MainForm : Form
                 try
                 {
                     ReplaceDeviceItems(devices);
-                    SelectDevice(captureDevice, controllerState.CaptureId, controllerState.CaptureIndex, 0);
-                    SelectDevice(outputDevice, controllerState.OutputId, controllerState.OutputIndex, Math.Min(1, Math.Max(0, outputDevice.Items.Count - 1)));
+                    RestoreRouteDevice(captureDevice, controllerState.CaptureId, controllerState.CaptureIndex, 0);
+                    RestoreRouteDevice(outputDevice, controllerState.OutputId, controllerState.OutputIndex, Math.Min(1, Math.Max(0, outputDevice.Items.Count - 1)));
                 }
                 finally
                 {
@@ -1973,8 +1990,8 @@ internal sealed class MainForm : Form
             try
             {
                 ReplaceDeviceItems(devices);
-                SelectDevice(captureDevice, controllerState.CaptureId, controllerState.CaptureIndex, 0);
-                SelectDevice(outputDevice, controllerState.OutputId, controllerState.OutputIndex, 0);
+                RestoreRouteDevice(captureDevice, controllerState.CaptureId, controllerState.CaptureIndex, 0);
+                RestoreRouteDevice(outputDevice, controllerState.OutputId, controllerState.OutputIndex, 0);
             }
             finally
             {
@@ -1989,7 +2006,7 @@ internal sealed class MainForm : Form
             routeRecoveryPending = false;
             restartAfterRouteRecovery = false;
             SetRouteEvent("Route recovery complete: saved endpoints are available again.");
-            SetWindowsDefaultToCapture();
+            if (controllerState.AutoFollowListeningDevice) SetWindowsDefaultToCapture();
             if (shouldRestart) StartProcessor();
         }
         lastDeviceFingerprint = fingerprint;
@@ -2819,8 +2836,11 @@ internal sealed class MainForm : Form
         try
         {
             controllerState.BufferMs = profile.BufferMs <= 0 ? 200 : profile.BufferMs;
-            SelectDevice(captureDevice, profile.CaptureId, profile.CaptureIndex, captureDevice.SelectedIndex);
-            SelectDevice(outputDevice, profile.OutputId, profile.OutputIndex, outputDevice.SelectedIndex);
+            if (controllerState.AutoFollowListeningDevice)
+            {
+                SelectDevice(captureDevice, profile.CaptureId, profile.CaptureIndex, captureDevice.SelectedIndex);
+                SelectDevice(outputDevice, profile.OutputId, profile.OutputIndex, outputDevice.SelectedIndex);
+            }
             SelectLatencyMode(controllerState.BufferMs);
             if (profile.Config.Count > 0)
             {
@@ -3167,6 +3187,18 @@ internal sealed class MainForm : Form
         }
     }
 
+    private void OnRouteSelectionChanged()
+    {
+        if (!controllerState.AutoFollowListeningDevice)
+        {
+            routeRecoveryPending = false;
+            restartAfterRouteRecovery = false;
+        }
+        SaveSelectedRoute();
+        if (!controllerState.AutoFollowListeningDevice && IsProcessorRunning())
+            AppendLog("Route saved. Stop and start the processor to apply it.");
+    }
+
     private void SaveSelectedRoute()
     {
         if (!suppressUiEvents) profileDirty = true;
@@ -3240,7 +3272,13 @@ internal sealed class MainForm : Form
         return count;
     }
 
-    private static void SelectDevice(ComboBox combo, string savedId, int savedIndex, int fallbackSelectedIndex)
+    private void RestoreRouteDevice(ComboBox combo, string savedId, int savedIndex, int fallback)
+    {
+        SelectDevice(combo, savedId, savedIndex, fallback,
+            requireSavedId: !controllerState.AutoFollowListeningDevice);
+    }
+
+    private static void SelectDevice(ComboBox combo, string savedId, int savedIndex, int fallbackSelectedIndex, bool requireSavedId = false)
     {
         if (!string.IsNullOrWhiteSpace(savedId))
         {
@@ -3252,6 +3290,12 @@ internal sealed class MainForm : Form
                     return;
                 }
             }
+        }
+
+        if (requireSavedId && !string.IsNullOrWhiteSpace(savedId))
+        {
+            combo.SelectedIndex = -1;
+            return;
         }
 
         for (var i = 0; i < combo.Items.Count; i++)
