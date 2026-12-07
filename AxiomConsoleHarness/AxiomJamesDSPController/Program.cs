@@ -540,6 +540,8 @@ internal sealed class MainForm : Form
         var panel = NewStack();
         page.Controls.Add(panel);
 
+        panel.Controls.Add(HealthLabel($"Controller version: {Application.ProductVersion}"));
+
         setupReadyLabel = new Label
         {
             AutoSize = true,
