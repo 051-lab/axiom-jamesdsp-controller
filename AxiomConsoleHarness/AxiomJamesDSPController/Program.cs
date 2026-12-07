@@ -400,6 +400,37 @@ internal sealed class MainForm : Form
         }
     }
 
+    protected override void WndProc(ref Message message)
+    {
+        const int WmQueryEndSession = 0x0011;
+        const int WmEndSession = 0x0016;
+        if (message.Msg == WmQueryEndSession)
+        {
+            // WinForms otherwise runs FormClosing here, before Windows has committed.
+            message.Result = new IntPtr(1);
+            return;
+        }
+        if (message.Msg == WmEndSession && message.WParam == IntPtr.Zero)
+        {
+            // Another app canceled shutdown. Keep the current session running.
+            message.Result = IntPtr.Zero;
+            return;
+        }
+        base.WndProc(ref message);
+    }
+
+    protected override void OnFormClosed(FormClosedEventArgs e)
+    {
+        if (e.CloseReason == CloseReason.WindowsShutDown)
+        {
+            // No helper launches or process waits during shutdown. The processor's
+            // kill-on-close job is released when the controller process exits.
+            StopControllerTimers();
+            trayIcon.Dispose();
+        }
+        base.OnFormClosed(e);
+    }
+
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
         if (!exitRequested && controllerState.CloseToTray && e.CloseReason == CloseReason.UserClosing)
@@ -409,18 +440,23 @@ internal sealed class MainForm : Form
             trayIcon.Visible = true;
             return;
         }
-        appClosing = true;
-        saveTimer.Stop();
-        outputTimer.Stop();
-        statusTimer.Stop();
-        routeMonitorTimer.Stop();
-        processorRestartTimer.Stop();
+        StopControllerTimers();
         WriteSessionSummary();
         StopProcessor();
         if (controllerState.RestoreDefaultOnExit) RestorePreviousWindowsDefault();
         trayIcon.Visible = false;
         trayIcon.Dispose();
         base.OnFormClosing(e);
+    }
+
+    private void StopControllerTimers()
+    {
+        appClosing = true;
+        saveTimer.Stop();
+        outputTimer.Stop();
+        statusTimer.Stop();
+        routeMonitorTimer.Stop();
+        processorRestartTimer.Stop();
     }
 
     protected override void OnResize(EventArgs e)
