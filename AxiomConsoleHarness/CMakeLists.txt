@@ -7,6 +7,9 @@ endif()
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+# Release packages must not require the VC redistributable for the native processor.
+# Keep the existing dynamic debug CRT for instrumented test builds.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:DebugDLL>")
 
 set(REPO_ROOT "${CMAKE_CURRENT_LIST_DIR}/..")
 set(JDSP_SHARED_CORE_ROOT "${REPO_ROOT}/third_party/JamesDSPManager" CACHE PATH "Pinned shared JamesDSPManager checkout")
@@ -85,6 +88,10 @@ target_compile_options(AxiomLiveprogSession PRIVATE /EHsc)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(JamesDSPRenderStreamFormatTests tests/render_stream_format_tests.cpp)
+    target_include_directories(JamesDSPRenderStreamFormatTests PRIVATE "${WIN_APP}/src")
+    target_compile_options(JamesDSPRenderStreamFormatTests PRIVATE /EHsc /fp:strict)
+    add_test(NAME render_stream_format COMMAND JamesDSPRenderStreamFormatTests)
     add_executable(JamesDSPAudioHealthTests tests/audio_health_tests.cpp)
     target_include_directories(JamesDSPAudioHealthTests PRIVATE "${WIN_APP}/src")
     target_compile_options(JamesDSPAudioHealthTests PRIVATE /EHsc /fp:strict)

@@ -38,6 +38,7 @@
 
 #include "DspConfig.h"
 #include "DspControlWorker.h"
+#include "RenderStreamFormat.h"
 #include <memory>
 
 struct DeviceShareMode;
@@ -667,7 +668,8 @@ void PrintUsage() {
 }
 
 // Main audio processing loop
-void AudioProcessingLoop(IMMDevice* captureDevice, IMMDevice* renderDevice) {
+bool AudioProcessingLoop(IMMDevice* captureDevice, IMMDevice* renderDevice) {
+    bool streamsStarted = false;
     IAudioClient* captureClient = nullptr;
     IAudioClient* renderClient = nullptr;
     IAudioCaptureClient* captureService = nullptr;
@@ -765,14 +767,25 @@ void AudioProcessingLoop(IMMDevice* captureDevice, IMMDevice* renderDevice) {
     hr = renderClient->GetMixFormat(&renderFormat);
     if (FAILED(hr)) goto cleanup;
     
-    std::cout << "[INFO] Render format: " << FormatDescription(renderFormat) << std::endl;
-    
     {
-        hr = renderClient->Initialize(AUDCLNT_SHAREMODE_SHARED, 0,
+        DWORD renderStreamFlags = 0;
+        const DWORD mixRate = renderFormat->nSamplesPerSec;
+        if (!ConfigureRenderStreamFormat(*renderFormat, captureFormat->nSamplesPerSec, renderStreamFlags)) {
+            std::cerr << "[ERROR] Invalid capture or render stream format." << std::endl;
+            goto cleanup;
+        }
+        if (renderStreamFlags != 0) {
+            std::cout << "[INFO] WASAPI render rate conversion: "
+                      << renderFormat->nSamplesPerSec << " -> " << mixRate << " Hz" << std::endl;
+        }
+        std::cout << "[INFO] Render format: " << FormatDescription(renderFormat) << std::endl;
+        hr = renderClient->Initialize(AUDCLNT_SHAREMODE_SHARED, renderStreamFlags,
             bufferDuration, 0, renderFormat, nullptr);
-        if (FAILED(hr)) goto cleanup;
+        if (FAILED(hr)) {
+            std::cerr << "[ERROR] Render init failed: 0x" << std::hex << hr << std::endl;
+            goto cleanup;
+        }
     }
-    
     hr = renderClient->GetService(__uuidof(IAudioRenderClient), (void**)&renderService);
     if (FAILED(hr)) goto cleanup;
     
@@ -787,27 +800,33 @@ void AudioProcessingLoop(IMMDevice* captureDevice, IMMDevice* renderDevice) {
         catch(const std::exception& error){std::cerr<<"[CONTROL] Startup failed: "<<error.what()<<std::endl;goto cleanup;}
     }
     
-    // Pre-fill render buffer
+    // Prefill the render stream before starting either client.
     {
-        UINT32 bufferFrames;
-        renderClient->GetBufferSize(&bufferFrames);
+        UINT32 bufferFrames = 0;
+        hr = renderClient->GetBufferSize(&bufferFrames);
+        if (FAILED(hr) || bufferFrames == 0) goto cleanup;
         const UINT32 prefillFrames = std::max<UINT32>(1, bufferFrames / 5);
-        BYTE* data;
-        renderService->GetBuffer(prefillFrames, &data);
-        if (data) {
-            memset(data, 0, prefillFrames * renderFormat->nBlockAlign);
-            renderService->ReleaseBuffer(prefillFrames, AUDCLNT_BUFFERFLAGS_SILENT);
-        }
+        BYTE* data = nullptr;
+        hr = renderService->GetBuffer(prefillFrames, &data);
+        if (FAILED(hr)) goto cleanup;
+        hr = renderService->ReleaseBuffer(prefillFrames, AUDCLNT_BUFFERFLAGS_SILENT);
+        if (FAILED(hr)) goto cleanup;
     }
-    
-    // Start keyboard thread
+
+    hr = captureClient->Start();
+    if (FAILED(hr)) {
+        std::cerr << "[ERROR] Capture start failed: 0x" << std::hex << hr << std::endl;
+        goto cleanup;
+    }
+    hr = renderClient->Start();
+    if (FAILED(hr)) {
+        captureClient->Stop();
+        std::cerr << "[ERROR] Render start failed: 0x" << std::hex << hr << std::endl;
+        goto cleanup;
+    }
+    streamsStarted = true;
     kbThread = new std::thread(keyboardThread);
-    
-    // Start streams
-    captureClient->Start();
-    renderClient->Start();
-    
-    
+
     uint64_t processedFrames = 0;
     uint64_t droppedFrames = 0;
     uint64_t silentFrames = 0;
@@ -946,7 +965,7 @@ void AudioProcessingLoop(IMMDevice* captureDevice, IMMDevice* renderDevice) {
                                     dspTotalMicros += dspMicros;
                                     dspMaxMicros = max(dspMaxMicros, dspMicros);
                                     uint64_t packetDeadlineMicros =
-                                        static_cast<uint64_t>(toWrite) * 1000000ULL /
+                                        static_cast<uint64_t>(numFrames) * 1000000ULL /
                                         static_cast<uint64_t>(captureFormat->nSamplesPerSec);
                                     if (dspMicros > packetDeadlineMicros) dspDeadlineMisses += 1;
                                     if (dspMicros > static_cast<uint64_t>(bufferMs) * 1000ULL) {
@@ -984,6 +1003,8 @@ void AudioProcessingLoop(IMMDevice* captureDevice, IMMDevice* renderDevice) {
     captureClient->Stop();
     renderClient->Stop();
     
+    // Wake the keyboard polling loop even if audio ended because of an endpoint failure.
+    g_running = false;
     // Wait for keyboard thread
     if (kbThread && kbThread->joinable()) kbThread->join();
     delete kbThread;
@@ -1000,6 +1021,7 @@ cleanup:
     if (captureFormat) CoTaskMemFree(captureFormat);
     if (renderClient) renderClient->Release();
     if (captureClient) captureClient->Release();
+    return streamsStarted;
 }
 
 int main(int argc, char* argv[]) {
@@ -1192,12 +1214,12 @@ int main(int argc, char* argv[]) {
     std::cout << "[INFO] Config: " << g_configFile << std::endl;
     
     // Run
-    AudioProcessingLoop(captureDevice, renderDevice);
+    const bool streamsStarted = AudioProcessingLoop(captureDevice, renderDevice);
     
     captureDevice->Release();
     renderDevice->Release();
     CoUninitialize();
     
     std::cout << "[INFO] Done." << std::endl;
-    return 0;
+    return streamsStarted ? 0 : 1;
 }
