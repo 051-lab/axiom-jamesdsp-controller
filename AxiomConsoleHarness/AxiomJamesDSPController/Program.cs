@@ -29,6 +29,8 @@ internal static class Program
             return;
         }
 
+        // Child processes inherit this mode, including during DLL initialization.
+        WindowsSession.SuppressCriticalErrorDialogs();
         ApplicationConfiguration.Initialize();
         try { Application.Run(new MainForm()); }
         catch (IOException failure)
@@ -36,6 +38,26 @@ internal static class Program
             MessageBox.Show(failure.Message,"JamesDSP Controller startup failed",MessageBoxButtons.OK,MessageBoxIcon.Error);
         }
     }
+}
+
+internal static class WindowsSession
+{
+    private const int SmShuttingDown = 0x2000;
+    private const uint SemFailCriticalErrors = 0x0001;
+
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int index);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetErrorMode();
+
+    [DllImport("kernel32.dll")]
+    private static extern uint SetErrorMode(uint mode);
+
+    internal static bool IsShuttingDown => GetSystemMetrics(SmShuttingDown) != 0;
+
+    internal static void SuppressCriticalErrorDialogs() =>
+        SetErrorMode(GetErrorMode() | SemFailCriticalErrors);
 }
 
 internal static class NativeWindowActivation
@@ -254,6 +276,8 @@ internal sealed class MainForm : Form
     private bool routeRecoveryPending = false;
     private bool restartAfterRouteRecovery = false;
     private bool appClosing = false;
+    private bool sessionEnding;
+    private bool PauseConsoleLaunches => sessionEnding || WindowsSession.IsShuttingDown;
     private bool exitRequested = false;
     private bool processorStopRequested = false;
     private bool processorRestartPending = false;
@@ -406,13 +430,16 @@ internal sealed class MainForm : Form
         const int WmEndSession = 0x0016;
         if (message.Msg == WmQueryEndSession)
         {
-            // WinForms otherwise runs FormClosing here, before Windows has committed.
+            // Pause helper launches while Windows waits for the other applications.
+            // WinForms otherwise runs FormClosing before the session end is committed.
+            sessionEnding = true;
             message.Result = new IntPtr(1);
             return;
         }
         if (message.Msg == WmEndSession && message.WParam == IntPtr.Zero)
         {
-            // Another app canceled shutdown. Keep the current session running.
+            // Another app canceled shutdown. Resume polling and pending retries.
+            sessionEnding = false;
             message.Result = IntPtr.Zero;
             return;
         }
@@ -1444,6 +1471,7 @@ internal sealed class MainForm : Form
 
     private void StartProcessor(bool automaticRestart = false)
     {
+        if (appClosing || PauseConsoleLaunches) return;
         if (!automaticRestart)
         {
             unexpectedExitCount = 0;
@@ -1507,6 +1535,7 @@ internal sealed class MainForm : Form
         lastProcessorCommand = consoleExe + " " + args;
         try
         {
+            if (PauseConsoleLaunches) return;
             var owned = OwnedProcessor.CreateSuspended(consoleExe, args.ToString(), Path.GetDirectoryName(consoleExe)!);
             processorOwner = owned;
             reportedOversizedLines = 0;
@@ -1671,6 +1700,7 @@ internal sealed class MainForm : Form
 
     private void RestartProcessorAfterFailure()
     {
+        if (PauseConsoleLaunches) return;
         processorRestartTimer.Stop();
         if (!processorRestartPending || appClosing || routeRecoveryPending) return;
         processorRestartPending = false;
@@ -1726,6 +1756,7 @@ internal sealed class MainForm : Form
 
     private void SetWindowsDefaultToCapture()
     {
+        if (PauseConsoleLaunches) return;
         if (captureDevice.SelectedItem is not DeviceInfo capture)
         {
             AppendLog("No capture/source endpoint selected.");
@@ -1741,6 +1772,7 @@ internal sealed class MainForm : Form
             {
                 controllerState.PreviousDefaultOutputId = currentDefault.Id;
             }
+            if (PauseConsoleLaunches) return;
             using var process = Process.Start(new ProcessStartInfo(consoleExe, "--set-default " + capture.Index)
             {
                 UseShellExecute = false,
@@ -1769,6 +1801,7 @@ internal sealed class MainForm : Form
 
     private DeviceInfo? GetWindowsDefaultDevice()
     {
+        if (PauseConsoleLaunches) return null;
         try
         {
             using var process = Process.Start(new ProcessStartInfo(consoleExe, "--get-default-json")
@@ -1817,6 +1850,7 @@ internal sealed class MainForm : Form
 
     private void RestorePreviousWindowsDefault()
     {
+        if (PauseConsoleLaunches) return;
         var previousId = controllerState.PreviousDefaultOutputId;
         if (string.IsNullOrWhiteSpace(previousId))
         {
@@ -1834,6 +1868,7 @@ internal sealed class MainForm : Form
 
         try
         {
+            if (PauseConsoleLaunches) return;
             using var process = Process.Start(new ProcessStartInfo(consoleExe, "--set-default " + previous.Index)
             {
                 UseShellExecute = false,
@@ -1918,6 +1953,7 @@ internal sealed class MainForm : Form
 
     private List<DeviceInfo>? EnumerateDevices(bool requireEndpointIdRouting = false)
     {
+        if (PauseConsoleLaunches) return null;
         try
         {
             using var helper = OwnedProcessor.CreateSuspended(consoleExe, "--list-devices-json",
@@ -1987,6 +2023,7 @@ internal sealed class MainForm : Form
 
     private void MonitorRouteDevices()
     {
+        if (appClosing || PauseConsoleLaunches) return;
         if (string.IsNullOrWhiteSpace(controllerState.CaptureId) || string.IsNullOrWhiteSpace(controllerState.OutputId)) return;
         var devices = EnumerateDevices();
         if (devices is null) return;
