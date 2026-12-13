@@ -259,6 +259,7 @@ internal sealed class MainForm : Form
     private readonly string statePath;
     private readonly Dictionary<string, Dictionary<string, string>> config = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, decimal> liveProgValues = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Action> restoreControlDefaults = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, NumericUpDown> numericControls = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, CheckBox> checkControls = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, ComboBox> comboControls = new(StringComparer.OrdinalIgnoreCase);
@@ -828,6 +829,7 @@ internal sealed class MainForm : Form
         var panel = NewStack();
         page.Controls.Add(panel);
 
+        panel.Controls.Add(Button("Reset to Defaults", (_, _) => ResetEffectDefaults("BassBoost", "StereoWide", "Reverb", "Tube", "Crossfeed")));
         panel.Controls.Add(CheckControl("BassBoost", "enabled", "Bass boost", false));
         panel.Controls.Add(NumberControl("BassBoost", "gain", "Bass boost gain (dB)", 0, 15, 0.5m, 0));
         panel.Controls.Add(CheckControl("StereoWide", "enabled", "Stereo wide", false));
@@ -846,6 +848,7 @@ internal sealed class MainForm : Form
         var page = NewPage("Darwin");
         var panel = NewStack();
         page.Controls.Add(panel);
+        panel.Controls.Add(Button("Reset to Defaults", (_, _) => ResetEffectDefaults("Darwin")));
         panel.Controls.Add(Label("Darwin filter packages combine a 256-tap filter with optional harmonic processing and automatic headroom."));
         panel.Controls.Add(CheckControl("Darwin", "enabled", "Enable Darwin filter", false));
         panel.Controls.Add(FileControl(
@@ -891,6 +894,7 @@ internal sealed class MainForm : Form
         var panel = NewStack();
         page.Controls.Add(panel);
 
+        panel.Controls.Add(Button("Reset to Defaults", (_, _) => ResetEffectDefaults("Compressor", "Equalizer")));
         panel.Controls.Add(CheckControl("Compressor", "enabled", "Compressor", false));
         panel.Controls.Add(NumberControl("Compressor", "granularity", "Compressor granularity", 1, 3, 1, 1));
         panel.Controls.Add(NumberControl("Compressor", "timeConstant", "Compressor time constant", 0, 1, 0.01m, 0.56m));
@@ -902,6 +906,25 @@ internal sealed class MainForm : Form
         panel.Controls.Add(ComboControl("Equalizer", "interpolation", "EQ interpolation", new[] { "0 Linear", "1 Cubic spline" }, 0));
         panel.Controls.Add(ArrayControl("Equalizer", "gains", "EQ gains", new[] { "25", "40", "63", "100", "160", "250", "400", "630", "1k", "1.6k", "2.5k", "4k", "6.3k", "10k", "16k" }, -24, 24, 0.5m));
         return page;
+    }
+
+    private void ResetEffectDefaults(params string[] sections)
+    {
+        UpdateWithoutUiEvents(() =>
+        {
+            foreach (var (controlKey, restore) in restoreControlDefaults)
+            {
+                if (sections.Contains(SplitConfigKey(controlKey).Section, StringComparer.OrdinalIgnoreCase))
+                    restore();
+            }
+
+            if (sections.Contains("Darwin", StringComparer.OrdinalIgnoreCase))
+            {
+                SetValue("Darwin", "filter", "");
+                ReloadDarwinPackage();
+            }
+        });
+        QueueSave();
     }
 
     private TabPage BuildFilesTab()
@@ -970,6 +993,11 @@ internal sealed class MainForm : Form
         var box = NumberRow(label, min, max, step, GetDecimal(section, key, fallback));
         var input = (NumericUpDown)box.Tag!;
         numericControls[ConfigKey(section, key)] = input;
+        restoreControlDefaults[ConfigKey(section, key)] = () =>
+        {
+            input.Value = fallback;
+            SetValue(section, key, input.Value.ToString(CultureInfo.InvariantCulture));
+        };
         input.ValueChanged += (_, _) =>
         {
             if (suppressUiEvents) return;
@@ -990,6 +1018,11 @@ internal sealed class MainForm : Form
             Padding = new Padding(4)
         };
         checkControls[ConfigKey(section, key)] = check;
+        restoreControlDefaults[ConfigKey(section, key)] = () =>
+        {
+            check.Checked = fallback;
+            SetValue(section, key, fallback ? "true" : "false");
+        };
         check.CheckedChanged += (_, _) =>
         {
             if (suppressUiEvents) return;
@@ -1006,6 +1039,11 @@ internal sealed class MainForm : Form
         combo.Items.AddRange(items);
         combo.SelectedIndex = Math.Clamp(GetInt(section, key, fallback), 0, items.Length - 1);
         comboControls[ConfigKey(section, key)] = combo;
+        restoreControlDefaults[ConfigKey(section, key)] = () =>
+        {
+            combo.SelectedIndex = fallback;
+            SetValue(section, key, fallback.ToString(CultureInfo.InvariantCulture));
+        };
         combo.SelectedIndexChanged += (_, _) =>
         {
             if (suppressUiEvents) return;
@@ -1030,6 +1068,11 @@ internal sealed class MainForm : Form
             inputs.Add((NumericUpDown)item.Tag!);
             flow.Controls.Add(item);
         }
+        restoreControlDefaults[ConfigKey(section, key)] = () =>
+        {
+            foreach (var input in inputs) input.Value = 0;
+            SetValue(section, key, string.Join(",", Enumerable.Repeat("0", inputs.Count)));
+        };
         foreach (var input in inputs)
         {
             input.ValueChanged += (_, _) =>
@@ -1059,6 +1102,11 @@ internal sealed class MainForm : Form
             darwinPackageText = text;
         }
         textControls[ConfigKey(section, key)] = text;
+        restoreControlDefaults[ConfigKey(section, key)] = () =>
+        {
+            text.Text = "";
+            SetValue(section, key, "");
+        };
         text.TextChanged += (_, _) =>
         {
             if (suppressUiEvents) return;
