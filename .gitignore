@@ -17,3 +17,8 @@ AxiomConsoleHarness/runtime/*
 # Local/debug artifacts produced by Windows testing
 JamesDSP-Windows/build-final/debug_log.txt
 JamesDSP-Windows/build-final/assets/dexopt/
+
+# Local Controller output and test settings
+/publish/
+/AxiomConsoleHarness/diagnostics/
+/AxiomConsoleHarness/liveprog-native-test.ini
