@@ -1,10 +1,11 @@
-# Axiom Windows harness build output
+# JamesDSP Controller Windows build output
 build-axiom-console/
 AxiomConsoleHarness/**/bin/
 AxiomConsoleHarness/**/obj/
 AxiomConsoleHarness/dist/
 
-# Axiom Windows harness local runtime state
+# JamesDSP Controller local runtime state
+AxiomConsoleHarness/jamesdsp-controller.ini
 AxiomConsoleHarness/axiom-liveprog-test.ini
 AxiomConsoleHarness/controller-state.json
 AxiomConsoleHarness/profiles/
@@ -16,3 +17,8 @@ AxiomConsoleHarness/runtime/*
 # Local/debug artifacts produced by Windows testing
 JamesDSP-Windows/build-final/debug_log.txt
 JamesDSP-Windows/build-final/assets/dexopt/
+
+# Local Controller output and test settings
+/publish/
+/AxiomConsoleHarness/diagnostics/
+/AxiomConsoleHarness/liveprog-native-test.ini
